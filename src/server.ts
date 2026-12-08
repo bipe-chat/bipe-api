@@ -9,7 +9,7 @@ import { MatrixAuth, StaffGate } from "./auth.js";
 import { loadConfig } from "./config.js";
 import { migrate, openDb } from "./db.js";
 import { ApiError } from "./errors.js";
-import { availability, claimHandleMove, handleChanges, lookup, myHandle, pruneHandleChanges, removeHandle, resolve, setHandle, startHandleMove } from "./handles.js";
+import { availability, claimHandleMove, handleChanges, lookup, myHandle, pruneHandleChanges, pruneHandleHolds, pruneHandleMoves, removeHandle, resolve, setHandle, startHandleMove } from "./handles.js";
 import { createPersonalInvite, inviteConnections, inviterReport, myInvites, nameInvite, previewInvite, pruneUnusedInvites, revokePersonalInvite } from "./invites.js";
 import { Mas } from "./mas.js";
 import { betaLogin } from "./beta-login.js";
@@ -47,7 +47,7 @@ import { Visits } from "./visits.js";
 import { researchRoutes } from "./research/routes.js";
 import { finishWebLink, Geo, signOutDevice, signOutOtherDevices, signOutWebLinks } from "./weblink.js";
 import { staffGrowth } from "./staff-report.js";
-import { recordKeychainMove } from "./transfer.js";
+import { pruneKeychainMoves, recordKeychainMove } from "./transfer.js";
 import { cancelDeletion, DELETION_TICK_MS, pruneDeletions, requestDeletion, runDueDeletions, type DeletionDeps } from "./deletion.js";
 import { pruneDeletionLog } from "./deletion-log.js";
 import { deleteLocalMedia, SynapseAdmin } from "./synapse-admin.js";
@@ -277,8 +277,11 @@ pruneGovbr();
 setInterval(pruneGovbr, 24 * 3_600_000).unref();
 // Retention limits of bipe#402 (mz, 9 November 2026): lapsed phone links and invites nobody used.
 const pruneRetention = () =>
-  void Promise.all([pruneLapsedLinks(db), pruneUnusedInvites(db)])
-    .then(([links, invites]) => (links > 0 || invites > 0) && console.log(`retention: ${links} lapsed phone links, ${invites} unused invites pruned`))
+  void Promise.all([pruneLapsedLinks(db), pruneUnusedInvites(db), pruneKeychainMoves(db), pruneHandleHolds(db), pruneHandleMoves(db)])
+    .then(([links, invites, keychain, holds, moves]) => {
+      const total = links + invites + keychain + holds + moves;
+      return total > 0 && console.log(`retention: ${links} lapsed phone links, ${invites} unused invites, ${keychain} keychain moves, ${holds} handle holds, ${moves} handle move codes pruned`);
+    })
     .catch((e) => console.error(`retention prune failed: ${(e as Error).message}`));
 pruneRetention();
 setInterval(pruneRetention, 24 * 3_600_000).unref();
