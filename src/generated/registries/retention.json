@@ -57,7 +57,7 @@
     "queue-places": "api:queueHousekeeping",
     "proposta-visits": "api:prunePropostaLog",
     "contact-lookup": "memory",
-    "cnpj-seal": ["api:pruneDeletions", "api:pruneOldReleases"],
+    "cnpj-seal": ["api:pruneDeletions", "api:downloadRelease"],
     "govbr-verification": ["api:pruneDeletions", "api:pruneGovbrChallenges"],
     "recoveries": "account",
     "attestation": "account",
