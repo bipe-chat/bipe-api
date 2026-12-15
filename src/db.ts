@@ -34,7 +34,7 @@ export const MIGRATIONS: readonly string[] = [
      hold_until timestamptz NOT NULL
    );`,
   `ALTER TABLE signups ALTER COLUMN invite_id DROP NOT NULL;`,
-  // Personal invites (docs/growth.md "Throttle"): created_by is NULL for admin invites.
+  // Personal invites ("Throttle" in the Growth document in Starlings): created_by is NULL for admin invites.
   `ALTER TABLE invites ADD COLUMN created_by text;
    CREATE INDEX invites_created_by ON invites (created_by) WHERE created_by IS NOT NULL;
    CREATE TABLE invite_grants (
@@ -1226,6 +1226,24 @@ export const MIGRATIONS: readonly string[] = [
    );
    CREATE INDEX public_feed_actions_at ON public_feed_actions (at);
    CREATE INDEX public_feed_actions_owner ON public_feed_actions (owner_id);`,
+  // ADR 0298, bipe#1567: the language of server text per user (no row: pt), and the English text of a news item.
+  `CREATE TABLE user_languages (
+     user_id text PRIMARY KEY,
+     lang text NOT NULL CHECK (lang IN ('pt', 'en')),
+     updated_at timestamptz NOT NULL DEFAULT now()
+   );
+   ALTER TABLE news_items ADD COLUMN body_en text;`,
+  // ADR 0283, bipe#1351: the hardware key of each phone (P-256 SubjectPublicKeyInfo DER), which asks for a one-time
+  // password. One key per Matrix device; the first key stays.
+  `CREATE TABLE device_keys (
+     user_id text NOT NULL,
+     device_id text NOT NULL,
+     public_key bytea NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now(),
+     last_used_at timestamptz,
+     uses integer NOT NULL DEFAULT 0,
+     PRIMARY KEY (user_id, device_id)
+   );`,
 ];
 
 /** Applies the migrations up to `until` (tests stop before one to check its backfill). */

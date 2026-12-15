@@ -21,6 +21,7 @@ export function loadRegistries(root) {
     officialAccounts: read("registries/official-accounts.json"),
     profiles: read("registries/profiles.json"),
     inviteCodes: read("registries/invite-codes.json"),
+    groupLimits: read("registries/group-limits.json"),
     phones: read("registries/phone-numbers.json"),
     bipeServers: read("registries/bipe-servers.json"),
     regions: read("registries/regions.json"),
@@ -65,6 +66,7 @@ export function loadRegistries(root) {
     mcpTools: read("registries/mcp-tools.json"),
     drafts: read("registries/drafts.json"),
     deviceKinds: read("registries/device-kinds.json"),
+    appleModels: read("registries/apple-models.json"),
     workNotes: read("registries/work-notes.json"),
     assistants: read("registries/assistants.json"),
     ageSignals: read("registries/age-signals.json"),
@@ -337,7 +339,7 @@ export function replyByFromEvent(event, ctx, reg) {
 export const DEVICE_KIND_KEYS = ["phone", "computer-app", "browser", "assistant", "bridge", "unknown"];
 export function validateDeviceKinds(d, phosphor) {
   if (d.version !== 1) fail("device-kinds: version must be 1");
-  if (d.eventType !== "chat.bipe.device_info") fail("device-kinds: unsupported ADR 0291 event type");
+  if (d.field !== "chat.bipe.device_info" || d.msgtype !== "m.notice") fail("device-kinds: unsupported ADR 0291 names");
   if (!Number.isInteger(d.fieldMaxLength) || d.fieldMaxLength < 16 || d.fieldMaxLength > 256) fail("device-kinds: fieldMaxLength must be an integer from 16 to 256");
   if (typeof d.unknownWarning !== "boolean") fail("device-kinds: unknownWarning must be a boolean");
   if (JSON.stringify(d.kinds.map((k) => k.key)) !== JSON.stringify(DEVICE_KIND_KEYS)) fail(`device-kinds: kinds must be exactly ${DEVICE_KIND_KEYS.join(", ")} in that order`);
@@ -358,6 +360,20 @@ export function validateDeviceKinds(d, phosphor) {
   });
   d.browsers.forEach((r, i) => rule(`browsers[${i}]`, r, ["pattern", "name"]));
   d.systems.forEach((r, i) => rule(`systems[${i}]`, r, ["pattern", "name"]));
+}
+
+// iPhone model names (bipe ADR 0291, bipe-chat/bipe#1517; registries/apple-models.json).
+export function validateAppleModels(a, deviceKinds) {
+  if (a.version !== 1 || !isObject(a.models)) fail("apple-models: version must be 1 with a models object");
+  for (const [id, name] of Object.entries(a.models)) {
+    if (!/^iPhone[0-9]+,[0-9]+$/.test(id)) fail(`apple-models: ${id} is not an iPhone identifier`);
+    if (typeof name !== "string" || name.trim() !== name || !name || name.length > deviceKinds.fieldMaxLength) fail(`apple-models: ${id} name`);
+  }
+}
+
+/** The product name of an iPhone identifier, or the text as it is (bipe-chat/bipe#1517). null stays null. */
+export function appleModelName(model, reg) {
+  return typeof model === "string" && Object.hasOwn(reg.appleModels.models, model) ? reg.appleModels.models[model] : model;
 }
 
 const deviceText = (v, max) => (typeof v === "string" && v.trim() && v.trim().length <= max ? v.trim() : null);
@@ -388,24 +404,25 @@ export function userAgentInfo(userAgent, reg) {
 }
 
 /**
- * Whether a drafts room event is a valid device entry (ADR 0291).
- * event: { type, sender, redacted?, origin_server_ts, content }. ctx: { ownUserId, senderDevice, senderVerified }, from the
- * SDK's encryption info. A self entry describes its own sending device; an approval entry describes another device.
+ * Whether a drafts room event is a valid device entry (ADR 0291): an m.room.message with msgtype m.notice and the field
+ * chat.bipe.device_info. event: { type, sender, redacted?, origin_server_ts, content }. ctx: { ownUserId, senderVerified }:
+ * senderVerified is false when the SDK shows a shield on the event (an unverified or unknown sending device).
+ * A self entry is the writing device's own; an approval entry is written by the phone that approved the device. The
+ * SDK timeline does not give the sending device ID, so the rule cannot check which device wrote an entry.
  * Returns { ok: true, entry: { deviceId, source, kind, model, os, app, linkedAt, linkedBy, attested, ts } } or { ok: false, reason }.
  */
 export function deviceInfoFromEvent(event, ctx, reg) {
   const d = reg.deviceKinds;
   const no = (reason) => ({ ok: false, reason });
-  if (!event || event.type !== d.eventType) return no("type");
+  if (!event || event.type !== "m.room.message") return no("type");
   if (event.redacted) return no("redacted");
   if (event.sender !== ctx.ownUserId) return no("sender");
-  if (!ctx.senderVerified || typeof ctx.senderDevice !== "string" || !ctx.senderDevice) return no("unverified");
-  const c = event.content;
-  if (!isObject(c)) return no("content");
+  if (!ctx.senderVerified) return no("unverified");
+  if (!isObject(event.content) || event.content.msgtype !== d.msgtype) return no("content");
+  const c = event.content[d.field];
+  if (!isObject(c)) return no("field");
   if (typeof c.device_id !== "string" || !c.device_id) return no("device_id");
-  if (c.source === "self") { if (c.device_id !== ctx.senderDevice) return no("self_other_device"); }
-  else if (c.source === "approval") { if (c.device_id === ctx.senderDevice) return no("approval_own_device"); }
-  else return no("source");
+  if (c.source !== "self" && c.source !== "approval") return no("source");
   if (!DEVICE_KIND_KEYS.includes(c.kind) || c.kind === "unknown") return no("kind");
   const text = {};
   for (const f of ["model", "os", "app", "linked_by"]) {
@@ -417,7 +434,7 @@ export function deviceInfoFromEvent(event, ctx, reg) {
   if (c.attested !== undefined && typeof c.attested !== "boolean") return no("attested");
   return {
     ok: true,
-    entry: { deviceId: c.device_id, source: c.source, kind: c.kind, model: text.model, os: text.os, app: text.app, linkedAt: c.linked_at ?? null, linkedBy: text.linked_by, attested: c.attested ?? false, ts: event.origin_server_ts ?? 0 },
+    entry: { deviceId: c.device_id, source: c.source, kind: c.kind, model: text.model, os: text.os, app: text.app, linkedAt: c.linked_at ?? null, linkedBy: text.linked_by, attested: c.attested ?? false, ts: Number.isInteger(event.origin_server_ts) ? event.origin_server_ts : 0 },
   };
 }
 
@@ -447,8 +464,8 @@ export function deviceRows(input, reg) {
       label: kind.label,
       section: kind.section,
       leavesBrazil: kind.leavesBrazil,
-      name: e?.model ?? e?.app ?? deviceText(dev.display_name, d.fieldMaxLength),
-      model: e?.model ?? null,
+      name: appleModelName(e?.model ?? null, reg) ?? e?.app ?? deviceText(dev.display_name, d.fieldMaxLength),
+      model: appleModelName(e?.model ?? null, reg),
       os: e?.os ?? null,
       app: e?.app ?? null,
       lastSeen: dev.last_seen_ts ?? null,
@@ -637,6 +654,7 @@ export function validateRegions(reg) {
     if (ids.has(r.id)) throw new Error(`regions: duplicate ${r.id}`);
     ids.add(r.id);
     if (typeof r.name !== "string" || !r.name) throw new Error(`regions: ${r.id} needs a name`);
+    if (reg.strings && (!reg.strings.strings[`bipe_region_${r.id}`] || !reg.stringsEn.strings[`bipe_region_${r.id}`])) throw new Error(`regions: string bipe_region_${r.id} missing`);
     if (typeof r.coreApi !== "string" || !r.coreApi.startsWith("https://")) throw new Error(`regions: ${r.id} coreApi must be https`);
     if (!["e2ee", "none"].includes(r.floor)) throw new Error(`regions: ${r.id} floor must be e2ee or none`);
     if (!(Array.isArray(r.phoneProofCountryCodes) && r.phoneProofCountryCodes.length > 0 && r.phoneProofCountryCodes.every((c) => /^[1-9][0-9]{0,2}$/.test(c)))) throw new Error(`regions: ${r.id} phoneProofCountryCodes must be country codes`);
@@ -773,6 +791,7 @@ function validate(reg, phosphor) {
   validateDrafts(reg.drafts);
   validateWorkNotes(reg.workNotes);
   validateDeviceKinds(reg.deviceKinds, phosphor);
+  validateAppleModels(reg.appleModels, reg.deviceKinds);
   const pxm = reg.pixMarks;
   if (pxm.eventType !== "chat.bipe.pix_mark" || pxm.relType !== "m.reference" || JSON.stringify(pxm.marks) !== '["sent","received","not_received"]' || pxm.txidMaxLength !== 25) fail("pix-marks: unsupported ADR 0046 schema");
   try { new RegExp(pxm.e2eIdPattern); } catch { fail("pix-marks: e2eIdPattern"); }

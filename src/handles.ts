@@ -186,6 +186,18 @@ export async function pruneHandleChanges(db: Db): Promise<number> {
   return rowCount ?? 0;
 }
 
+/** A hold on a released @ lasts 90 days (bipe-shared product/data.json, handle). Expired holds blocked nothing already. */
+export async function pruneHandleHolds(db: Db): Promise<number> {
+  const { rowCount } = await db.query("DELETE FROM handle_holds WHERE hold_until < now()");
+  return rowCount ?? 0;
+}
+
+/** A code to move an @ lasts 10 minutes (bipe-shared product/data.json, handle-move). */
+export async function pruneHandleMoves(db: Db): Promise<number> {
+  const { rowCount } = await db.query("DELETE FROM handle_moves WHERE expires_at < now()");
+  return rowCount ?? 0;
+}
+
 export async function lookup(db: Db, raw: string) {
   const { rows } = await db.query<{ handle: string; user_id: string }>(
     "SELECT handle, user_id FROM handles WHERE handle = $1",

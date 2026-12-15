@@ -48,7 +48,7 @@ export async function returnInviteUse(db: Db, inviteId: number): Promise<void> {
   await db.query("UPDATE invites SET uses_left = uses_left + 1, used_at = NULL WHERE id = $1", [inviteId]);
 }
 
-// Personal invites: single use, 7 days, revocable while pending (docs/growth.md "Throttle").
+// Personal invites: single use, 7 days, revocable while pending ("Throttle" in the Growth document in Starlings).
 const PERSONAL_INVITE_DAYS = 7;
 
 /** An expiry date as the invite page and the link preview show it: day and month in words, Brasília time. */
@@ -249,7 +249,7 @@ export async function inviteConnections(db: Db, userId: string) {
 }
 
 /**
- * Inviters ranked by joins, for growth strategy (docs/growth.md). sent: personal invites created.
+ * Inviters ranked by joins, for growth strategy (the Growth document in Starlings). sent: personal invites created.
  * joined: people who signed up with them. downstream: everyone in the invite tree below the user.
  * Only inviters on `serverName`: the old proseio.com.br accounts stay out of the report.
  */

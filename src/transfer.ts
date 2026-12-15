@@ -35,6 +35,12 @@ export async function recordKeychainMove(db: Db, userId: string, deviceId: strin
   );
 }
 
+/** The register (bipe-shared product/data.json, keychain-moves) promises 90 days after the move. */
+export async function pruneKeychainMoves(db: Db): Promise<number> {
+  const { rowCount } = await db.query("DELETE FROM keychain_moves WHERE moved_at < now() - interval '90 days'");
+  return rowCount ?? 0;
+}
+
 export interface ReadinessInput {
   /** iOS devices seen in the window: one entry per (user, device). */
   devices: { userId: string; deviceId: string }[];

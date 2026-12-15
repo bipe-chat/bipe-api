@@ -35,6 +35,7 @@ export type ErrorId =
   | "deletion_pending"
   | "keep_limit"
   | "group_link_no_access"
+  | "group_full"
   | "pin_reset_pending"
   // Business tools (bipe-shared api/business-schemas.json AgendaError, BusinessToolError).
   | "slot_taken"
@@ -70,7 +71,12 @@ export type ErrorId =
   | "seat_required"
   | "chat_taken"
   // Interno (ADR 0284 phase B).
-  | "geral_exists";
+  | "geral_exists"
+  | "recovery_changed"
+  // Device key and one-time password (ADR 0283).
+  | "device_key_exists"
+  | "device_key_missing"
+  | "device_first_required";
 
 const STATUS: Record<ErrorId, 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503> = {
   bad_request: 400,
@@ -109,6 +115,7 @@ const STATUS: Record<ErrorId, 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 50
   pin_reset_pending: 409,
   keep_limit: 409,
   group_link_no_access: 409,
+  group_full: 409,
   slot_taken: 409,
   hold_expired: 409,
   too_many_open_bookings: 422,
@@ -140,6 +147,10 @@ const STATUS: Record<ErrorId, 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 50
   seat_required: 403,
   chat_taken: 409,
   geral_exists: 409,
+  recovery_changed: 409,
+  device_key_exists: 409,
+  device_key_missing: 409,
+  device_first_required: 409,
 };
 
 export class ApiError extends Error {

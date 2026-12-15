@@ -9,7 +9,7 @@ import { MatrixAuth, StaffGate } from "./auth.js";
 import { loadConfig } from "./config.js";
 import { migrate, openDb } from "./db.js";
 import { ApiError } from "./errors.js";
-import { availability, claimHandleMove, handleChanges, lookup, myHandle, pruneHandleChanges, removeHandle, resolve, setHandle, startHandleMove } from "./handles.js";
+import { availability, claimHandleMove, handleChanges, lookup, myHandle, pruneHandleChanges, pruneHandleHolds, pruneHandleMoves, removeHandle, resolve, setHandle, startHandleMove } from "./handles.js";
 import { createPersonalInvite, inviteConnections, inviterReport, myInvites, nameInvite, previewInvite, pruneUnusedInvites, revokePersonalInvite } from "./invites.js";
 import { Mas } from "./mas.js";
 import { betaLogin } from "./beta-login.js";
@@ -17,6 +17,7 @@ import { RateLimiter } from "./ratelimit.js";
 import { SignupLimits } from "./signup-limits.js";
 import { newChallenge } from "./attest.js";
 import { refreshKeyAttestationStatus } from "./key-attest.js";
+import { passwordOnce, registerDeviceKey } from "./device-keys.js";
 import { checkInternal, mayInvite, POLICIES, policyOf, setPolicy } from "./messaging.js";
 import { Reach } from "./reach.js";
 import { ReachTiers, reachSettings } from "./reach-tiers.js";
@@ -46,7 +47,7 @@ import { Visits } from "./visits.js";
 import { researchRoutes } from "./research/routes.js";
 import { finishWebLink, Geo, signOutDevice, signOutOtherDevices, signOutWebLinks } from "./weblink.js";
 import { staffGrowth } from "./staff-report.js";
-import { recordKeychainMove } from "./transfer.js";
+import { pruneKeychainMoves, recordKeychainMove } from "./transfer.js";
 import { cancelDeletion, DELETION_TICK_MS, pruneDeletions, requestDeletion, runDueDeletions, type DeletionDeps } from "./deletion.js";
 import { pruneDeletionLog } from "./deletion-log.js";
 import { deleteLocalMedia, SynapseAdmin } from "./synapse-admin.js";
@@ -59,6 +60,7 @@ import { BODY_MAX_BYTES, getBugReport, listBugReports, pruneBugReports, readBugR
 import { Intake, verifyIntakeSignature } from "./intake.js";
 import { SupportBot } from "./support.js";
 import { NewsBot } from "./news.js";
+import { langFromHeader, UserLanguages } from "./user-language.js";
 import { startCvmRefresh } from "./cvm.js";
 import { currentBanner } from "./banner.js";
 import { groupLinkPreviewHtml, invitePreviewHtml } from "./invite-preview.js";
@@ -100,6 +102,8 @@ if (phoneKeys.current && phoneKeys.previous && phoneKeys.current !== phoneKeys.p
 const invitePolicy = { perUser: config.INVITES_PER_USER, respawnDays: config.INVITE_RESPAWN_DAYS };
 const growth = new Growth(db, { secret: config.BIPE_GROWTH_HMAC_SECRET, synapseUrl: config.SYNAPSE_DATABASE_URL, serverName: config.SERVER_NAME, skipUsers: [config.SUPPORT_USER_ID, config.NEWS_USER_ID, config.GROUPS_USER_ID] });
 const news = new NewsBot(db, config);
+// ADR 0298, bipe#1567: the app's language from Accept-Language; a change renames the user's news room.
+const languages = new UserLanguages(db, (userId, lang) => news.relabel(userId, lang));
 // First-contact outcomes (bipe#845): off without BIPE_GROWTH_HMAC_SECRET; reports need SYNAPSE_DATABASE_URL.
 const reach = new Reach(db, { secret: config.BIPE_GROWTH_HMAC_SECRET, synapseUrl: config.SYNAPSE_DATABASE_URL, serverName: config.SERVER_NAME });
 // Synapse admin API (account deletion, voice audio expiry, device pushes). Null without SYNAPSE_ADMIN_TOKEN.
@@ -199,6 +203,10 @@ const limits = {
   credentials: new RateLimiter(5, 3_600_000),
   emailSet: new RateLimiter(5, 3_600_000),
   keychainMove: new RateLimiter(20, 3_600_000),
+  // ADR 0283: a phone registers its key after each new session, and asks for a password at each link approval.
+  deviceKey: new RateLimiter(20, 3_600_000),
+  passwordOnceChallenge: new RateLimiter(20, 3_600_000),
+  passwordOnce: new RateLimiter(10, 3_600_000),
   approvalNudge: new RateLimiter(accountRules.approvalNudgeMaxPerHour, 3_600_000),
   voiceMedia: new RateLimiter(120, 3_600_000),
   keptMedia: new RateLimiter(120, 3_600_000),
@@ -269,8 +277,11 @@ pruneGovbr();
 setInterval(pruneGovbr, 24 * 3_600_000).unref();
 // Retention limits of bipe#402 (mz, 9 November 2026): lapsed phone links and invites nobody used.
 const pruneRetention = () =>
-  void Promise.all([pruneLapsedLinks(db), pruneUnusedInvites(db)])
-    .then(([links, invites]) => (links > 0 || invites > 0) && console.log(`retention: ${links} lapsed phone links, ${invites} unused invites pruned`))
+  void Promise.all([pruneLapsedLinks(db), pruneUnusedInvites(db), pruneKeychainMoves(db), pruneHandleHolds(db), pruneHandleMoves(db)])
+    .then(([links, invites, keychain, holds, moves]) => {
+      const total = links + invites + keychain + holds + moves;
+      return total > 0 && console.log(`retention: ${links} lapsed phone links, ${invites} unused invites, ${keychain} keychain moves, ${holds} handle holds, ${moves} handle move codes pruned`);
+    })
     .catch((e) => console.error(`retention prune failed: ${(e as Error).message}`));
 pruneRetention();
 setInterval(pruneRetention, 24 * 3_600_000).unref();
@@ -569,6 +580,23 @@ app.use("/v1/*", (c, next) =>
   c.req.header("origin") === webOrigin && !c.req.path.startsWith("/v1/admin/") ? webCors(c, next) : next(),
 );
 
+// ADR 0298: after a request with an access token of this homeserver succeeds, the app's language (Accept-Language)
+// is stored when it changed. The route's own auth call filled the token cache, so this costs no second whoami.
+// Staff routes, OpenID tokens of other servers and failed requests change nothing; a failure here never fails the request.
+app.use("/v1/*", async (c, next) => {
+  await next();
+  const lang = langFromHeader(c.req.header("accept-language"));
+  const authorization = c.req.header("authorization");
+  if (!lang || !authorization || c.res.status >= 400 || c.req.header("x-matrix-server-name") !== undefined) return;
+  if (c.req.path.startsWith("/v1/admin/")) return;
+  try {
+    const { userId } = await auth.session(authorization);
+    await languages.observe(userId, lang);
+  } catch {
+    // An invalid token or a database error: the language waits for the next request.
+  }
+});
+
 /** Core routes (ADR 0168, bipe-chat/bipe#646): a token of this homeserver, or an OpenID token with X-Matrix-Server-Name. */
 function coreSession(c: Context): Promise<{ userId: string; deviceId: string | null }> {
   return auth.coreSession(c.req.header("authorization"), c.req.header("x-matrix-server-name"));
@@ -799,6 +827,42 @@ app.post("/v1/me/keychain-move", async (c) => {
   limits.keychainMove.check(userId);
   await recordKeychainMove(db, userId, deviceId);
   return c.body(null, 204);
+});
+
+// ADR 0283 (bipe#1351): phones keep no hidden password. The device comes from the access token, never the body.
+const DeviceKeyBody = z.object({ public_key: z.string().min(1).max(512) });
+const PasswordOnceBody = z.object({
+  device_id: z.string().min(1).max(255),
+  challenge: z.string().min(1).max(128),
+  signature: z.string().min(1).max(512),
+});
+
+app.post("/v1/me/device-key", async (c) => {
+  const { userId, deviceId } = await auth.session(c.req.header("authorization"));
+  if (!deviceId) throw new ApiError("bad_request", "device_required");
+  limits.deviceKey.check(userId);
+  const { public_key } = await parse(c, DeviceKeyBody);
+  await registerDeviceKey(db, userId, deviceId, public_key);
+  return c.body(null, 204);
+});
+
+app.post("/v1/me/password-once/challenge", async (c) => {
+  const userId = await ownerOf(c);
+  limits.passwordOnceChallenge.check(userId);
+  c.header("cache-control", "no-store");
+  return c.json({ challenge: newChallenge() });
+});
+
+app.post("/v1/me/password-once", async (c) => {
+  const { userId, deviceId } = await auth.session(c.req.header("authorization"));
+  if (!deviceId) throw new ApiError("bad_request", "device_required");
+  // A company account: only an owner device gets the password (ADR 0251 point 11).
+  await requireOwnerDevice({ db, mas }, userId, deviceId);
+  limits.passwordOnce.check(userId);
+  const body = await parse(c, PasswordOnceBody);
+  if (body.device_id !== deviceId) throw new ApiError("bad_request", "device_id");
+  c.header("cache-control", "no-store");
+  return c.json(await passwordOnce(accounts, userId, deviceId, body.challenge, body.signature));
 });
 
 // bipe#628: a new device waits for approval; push a nudge to the account's other Bipe Next devices.
@@ -1305,12 +1369,13 @@ const StarlingsReplyBody = z.object({
   author: z.object({ name: z.string().max(120) }),
 });
 app.post("/v1/support/starlings", async (c) => {
-  limits.starlingsReply.check("all");
   if (!config.STARLINGS_APP_INTAKE_KEY) throw new ApiError("support_unavailable");
   const raw = await c.req.text();
   if (!verifyIntakeSignature(config.STARLINGS_APP_INTAKE_KEY, "reply", c.req.header("x-starlings-timestamp"), c.req.header("x-starlings-signature"), raw)) {
     throw new ApiError("unauthorized");
   }
+  // After the signature (bipe-chat/bipe#1372): an unsigned request never uses the budget of signed replies.
+  limits.starlingsReply.check("all");
   let json: unknown;
   try {
     json = JSON.parse(raw);
