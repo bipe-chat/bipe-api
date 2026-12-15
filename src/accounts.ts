@@ -63,7 +63,7 @@ export interface Credentials {
   recovery_token: string;
 }
 
-function localpartOf(config: Config, userId: string): string {
+export function localpartOf(config: Config, userId: string): string {
   const m = /^@([^:]+):(.+)$/.exec(userId);
   if (!m || m[2] !== config.SERVER_NAME) throw new ApiError("not_found");
   return m[1]!;
@@ -173,6 +173,40 @@ export async function setPin(deps: AccountDeps, userId: string, pin: string, old
     return Boolean(rows[0]?.pin_hash);
   });
   if (hadPin) await notify(deps, userId, "bipe_mail_notice_pin_changed");
+}
+
+/**
+ * ADR 0283 rule 13 (bipe#1350): a signed-in phone resets a forgotten PIN, for a person with no recovery email. The app
+ * ran the biometric owner check first. The reset is a pin_reset recovery with method device and the email path's
+ * delay, alerts, claim and cancel. One waiting PIN reset per account, by any method. Returns the claim secret once.
+ */
+export async function startPinReset(deps: AccountDeps, userId: string, newPin: string) {
+  checkPinRule(newPin);
+  const newPinHash = await deps.pins.hash(newPin);
+  const claim = newSecret();
+  const id = newRecoveryId();
+  const readyAt = await inTransaction(deps.db, async (client) => {
+    // The row lock serialises two requests of one account.
+    const { rows } = await client.query<{ pin_hash: string | null }>("SELECT pin_hash FROM account_secrets WHERE user_id = $1 FOR UPDATE", [userId]);
+    if (!rows[0]?.pin_hash) throw new ApiError("pin_not_set");
+    // A waiting reset counts until its claim window ends (shownState expired).
+    const { rows: waiting } = await client.query(
+      `SELECT 1 FROM recoveries WHERE user_id = $1 AND state = 'waiting' AND purpose = 'pin_reset'
+       AND ready_at > now() - make_interval(days => $2)`,
+      [userId, accountRules.recoveryClaimDays],
+    );
+    if (waiting.length > 0) throw new ApiError("pin_reset_pending");
+    const res = await client.query<{ ready_at: Date }>(
+      `INSERT INTO recoveries (id, user_id, method, purpose, state, claim_hash, new_pin_hash, started_at, ready_at)
+       VALUES ($1, $2, 'device', 'pin_reset', 'waiting', $3, $4, now(), now() + make_interval(hours => $5))
+       RETURNING ready_at`,
+      [id, userId, secretHash(claim), newPinHash, accountRules.recoveryDelayHours.email],
+    );
+    return res.rows[0]!.ready_at;
+  });
+  await notify(deps, userId, "bipe_mail_notice_pin_reset_started", readyAt);
+  await pushToDevices(deps.push, userId, "recovery_started", null);
+  return { recovery_id: id, claim_secret: claim, purpose: "pin_reset" as const, ready_at: readyAt.toISOString() };
 }
 
 // --- Credentials -------------------------------------------------------------------------------------
@@ -315,7 +349,9 @@ export async function accountStatus({ db }: AccountDeps, userId: string, maxAcco
     ...(pending ? { email_pending: pending } : {}),
     recoveries: recoveries.rows.map((r) => ({
       id: r.id,
-      method: r.method,
+      // bipe#1350: a reset that a signed-in phone started is method device here. Android builds before it fail on an
+      // unknown method, so the apps get email; the alert text depends only on the purpose.
+      method: r.method === "device" ? "email" : r.method,
       purpose: r.purpose,
       state: shownState(r, now),
       created_at: r.created_at.toISOString(),
@@ -387,8 +423,17 @@ export async function checkNewEmail(deps: AccountDeps, email: string, userId: st
   if (await emailTaken(deps, email, userId)) throw new ApiError("email_taken");
 }
 
-export async function setEmail(deps: AccountDeps, userId: string, raw: string, lang: Lang): Promise<void> {
+/** The recovery email can reset the PIN, so a session alone cannot change it. An account with no PIN has nothing to check. */
+async function requirePinIfSet(deps: AccountDeps, userId: string, pin: string | undefined): Promise<void> {
+  const { rows } = await deps.db.query("SELECT 1 FROM account_secrets WHERE user_id = $1 AND pin_hash IS NOT NULL", [userId]);
+  if (rows.length === 0) return;
+  if (pin === undefined) throw new ApiError("bad_request", "pin");
+  await verifyPin(deps, userId, pin, "session");
+}
+
+export async function setEmail(deps: AccountDeps, userId: string, raw: string, lang: Lang, pin?: string): Promise<void> {
   if (!deps.mailer.enabled) throw new ApiError("email_unavailable");
+  await requirePinIfSet(deps, userId, pin);
   const email = normalizeEmail(raw);
   const { rows } = await deps.db.query<{ email: string | null }>("SELECT email FROM recovery_emails WHERE user_id = $1", [userId]);
   if (rows[0]?.email === email) return;
@@ -425,7 +470,8 @@ export async function verifyEmail(deps: AccountDeps, token: string): Promise<voi
   if (old) sendNotice(deps, old.email, old.lang, "bipe_mail_notice_email_removed");
 }
 
-export async function removeEmail(deps: AccountDeps, userId: string): Promise<void> {
+export async function removeEmail(deps: AccountDeps, userId: string, pin?: string): Promise<void> {
+  await requirePinIfSet(deps, userId, pin);
   const { rows } = await deps.db.query<{ email: string | null; lang: Lang }>(
     "DELETE FROM recovery_emails WHERE user_id = $1 RETURNING email, lang",
     [userId],
@@ -492,14 +538,27 @@ export async function confirmRecoveryEmail(deps: AccountDeps, token: string, pin
 
   const claim = newSecret();
   const delayHours = accountRules.recoveryDelayHours.email;
-  const res = await deps.db.query<{ ready_at: Date }>(
-    `UPDATE recoveries SET state = 'waiting', purpose = $2, claim_hash = $3, new_pin_hash = $4, link_hash = NULL,
-       started_at = now(), ready_at = now() + make_interval(hours => $5)
-     WHERE id = $1 AND state = 'link_sent' AND link_hash = $6
-     RETURNING ready_at`,
-    [found.id, purpose, secretHash(claim), newPinHash, delayHours, linkHash],
-  );
-  const readyAt = res.rows[0]?.ready_at;
+  const readyAt = await inTransaction(deps.db, async (client) => {
+    if (purpose === "pin_reset") {
+      // One waiting PIN reset per account, by any method (bipe-chat/bipe#1374). The row lock serialises this with
+      // startPinReset and a second email link; the refusal leaves this link unused.
+      await client.query("SELECT 1 FROM account_secrets WHERE user_id = $1 FOR UPDATE", [found.user_id]);
+      const { rows: waiting } = await client.query(
+        `SELECT 1 FROM recoveries WHERE user_id = $1 AND state = 'waiting' AND purpose = 'pin_reset'
+         AND ready_at > now() - make_interval(days => $2)`,
+        [found.user_id, accountRules.recoveryClaimDays],
+      );
+      if (waiting.length > 0) throw new ApiError("pin_reset_pending");
+    }
+    const res = await client.query<{ ready_at: Date }>(
+      `UPDATE recoveries SET state = 'waiting', purpose = $2, claim_hash = $3, new_pin_hash = $4, link_hash = NULL,
+         started_at = now(), ready_at = now() + make_interval(hours => $5)
+       WHERE id = $1 AND state = 'link_sent' AND link_hash = $6
+       RETURNING ready_at`,
+      [found.id, purpose, secretHash(claim), newPinHash, delayHours, linkHash],
+    );
+    return res.rows[0]?.ready_at;
+  });
   // A second request with the same link got here first.
   if (!readyAt) throw new ApiError("recovery_invalid");
   await notify(deps, found.user_id, purpose === "access" ? "bipe_mail_notice_recovery_started" : "bipe_mail_notice_pin_reset_started", readyAt);
@@ -572,12 +631,20 @@ function sendNotice(deps: AccountDeps, email: string, lang: Lang, key: string, w
   deps.mailer.sendLater(email, appString(lang, "bipe_mail_notice_subject"), mailBody(lang, text), "notice");
 }
 
-/** Security notice to the account's verified recovery email, when it has one. */
+/**
+ * Security notice to the account's verified recovery email, when it has one. Never throws (bipe-chat/bipe#1401): it runs
+ * after a commit, and a failure there must not turn a finished recovery into a 500 that loses the one-time credentials.
+ * A failure logs the notice key and the error name only.
+ */
 export async function notify(deps: AccountDeps, userId: string, key: string, when?: Date): Promise<void> {
   if (!deps.mailer.enabled) return;
-  const { rows } = await deps.db.query<{ email: string; lang: Lang }>(
-    "SELECT email, lang FROM recovery_emails WHERE user_id = $1 AND email IS NOT NULL",
-    [userId],
-  );
-  if (rows[0]) sendNotice(deps, rows[0].email, rows[0].lang, key, when);
+  try {
+    const { rows } = await deps.db.query<{ email: string; lang: Lang }>(
+      "SELECT email, lang FROM recovery_emails WHERE user_id = $1 AND email IS NOT NULL",
+      [userId],
+    );
+    if (rows[0]) sendNotice(deps, rows[0].email, rows[0].lang, key, when);
+  } catch (e) {
+    console.error(`accounts: notice ${key} failed: ${(e as Error).name}`);
+  }
 }

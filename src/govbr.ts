@@ -6,19 +6,20 @@
 //
 // bipe#542 (a real gov.br-signed file, 3 Nov 2026) confirmed both guesses: the CPF is in SAN 2.16.76.1.3.1 (personOf) and
 // the code survives signing as an incremental update (containsCode). Both still fail closed.
-import { createHmac, randomInt, randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import type * as pkijs from "pkijs";
 import type { BadgeEnvelope } from "./badges.js";
 import { commonName, otherNames, verifyCms, type CmsFailure } from "./cms.js";
 import type { Db } from "./db.js";
 import { ApiError } from "./errors.js";
+import { recordPersonProof } from "./person-proof.js";
+import { brGovbr } from "./schemes-br.js";
 
 const LIFE_MS = 30 * 60_000;
 // No 0/O and 1/I: the code is read by people.
 const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const GOVBR_PDF_MAX_BYTES = 5 * 1024 * 1024;
-const FILE_NAME = "bipe-verificacao.pdf";
 const MARKER = "bipe-govbr:";
 // ICP-Brasil person data otherName: birth date (8 digits), then the CPF (11 digits), then more fields.
 const OID_PERSON_DATA = "2.16.76.1.3.1";
@@ -31,15 +32,28 @@ export type GovbrStatus =
 
 export type GovbrDeps = {
   roots: pkijs.Certificate[];
-  cpfSecret: string | undefined;
+  /** The dedupe secret of scheme br.govbr (BIPE_CPF_HMAC_SECRET). */
+  dedupeSecret: string | undefined;
   /** The caller's badge after a verification, or null when badges are off. */
   badgeOf: (userId: string) => Promise<BadgeEnvelope | null>;
+  /** The master key the new proof binds to (ADR 0239), or null. */
+  masterKeyOf: (userId: string) => Promise<string | null>;
 };
 
 function newCode(): string {
   let s = "";
   for (let i = 0; i < 6; i++) s += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
   return `${s.slice(0, 3)}-${s.slice(3)}`;
+}
+
+/**
+ * GovbrChallenge.fileName (bipe-chat/bipe#998): bipe_<handle>_<code>.pdf, so a person with several accounts or several
+ * attempts can tell the files apart. The handle in lower case keeps only a-z, 0-9, dot, underscore and hyphen; no
+ * handle (or nothing left): bipe_verificacao_<code>.pdf.
+ */
+export function challengeFileName(handle: string | null | undefined, code: string): string {
+  const who = (handle ?? "").toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 64) || "verificacao";
+  return `bipe_${who}_${code}.pdf`;
 }
 
 /** POST /v1/verifications/govbr: a challenge bound to the caller's device key. */
@@ -56,7 +70,7 @@ export async function createGovbrChallenge(db: Db, userId: string, deviceKey: st
     code,
     expiresAt,
   ]);
-  return { verificationId: id, pdf: challengePdf(who, code, now).toString("base64"), fileName: FILE_NAME, expiresAt: expiresAt.toISOString() };
+  return { verificationId: id, pdf: challengePdf(who, code, now).toString("base64"), fileName: challengeFileName(rows[0]?.handle, code), expiresAt: expiresAt.toISOString() };
 }
 
 export type ChallengeRow = { id: string; device_key: string; code: string; expires_at: Date; used_at: Date | null };
@@ -82,7 +96,7 @@ export async function submitGovbrDocument(db: Db, deps: GovbrDeps, userId: strin
   const row = rows[0];
   if (!row || row.used_at) throw new ApiError("not_found");
   if (deps.roots.length === 0) throw new ApiError("internal", "govbr_roots_missing");
-  if (!deps.cpfSecret) throw new ApiError("internal", "cpf_secret_missing");
+  if (!deps.dedupeSecret) throw new ApiError("internal", "cpf_secret_missing");
   const reject = (reason: GovbrReason): GovbrStatus => ({ verificationId: id, state: "rejected", reason });
 
   const checked = await checkSignedPdf(pdf, deps.roots, now);
@@ -97,7 +111,8 @@ export async function submitGovbrDocument(db: Db, deps: GovbrDeps, userId: strin
   if (!person.name) return reject("not_govbr");
   // Fail closed and loud: a gov.br certificate without a CPF we can read means personOf needs the #542 answer.
   if (!person.cpf) throw new ApiError("internal", "govbr_cpf_missing");
-  const cpfHash = createHmac("sha256", deps.cpfSecret).update(person.cpf).digest("hex");
+  const masterKey = await deps.masterKeyOf(userId);
+  if (!masterKey) throw new ApiError("internal", "master_key_unavailable");
 
   const client = await db.connect();
   try {
@@ -106,12 +121,16 @@ export async function submitGovbrDocument(db: Db, deps: GovbrDeps, userId: strin
     if (used.rowCount !== 1) throw new ApiError("not_found");
     // The challenge in the URL ends with the one that matched: the app asked for it, and it must not verify again.
     if (match.id !== id) await client.query("UPDATE govbr_challenges SET used_at = $2 WHERE id = $1 AND used_at IS NULL", [id, now]);
-    await client.query(
-      `INSERT INTO person_verifications (user_id, level, verified_name, cpf_hash, device_key, verified_at)
-       VALUES ($1, 'govbr', $2, $3, $4, $5)
-       ON CONFLICT (user_id) DO UPDATE SET level = 'govbr', verified_name = $2, cpf_hash = $3, device_key = $4, verified_at = $5`,
-      [userId, person.name, cpfHash, match.device_key, now],
-    );
+    // Another CPF on this account means another person, and a CPF of another account is cpf_in_use (person-proof.ts).
+    await recordPersonProof(client, {
+      proof: brGovbr,
+      secret: deps.dedupeSecret,
+      subject: person.cpf,
+      userId,
+      verifiedName: person.name,
+      masterKey,
+      now,
+    });
     await client.query("COMMIT");
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});

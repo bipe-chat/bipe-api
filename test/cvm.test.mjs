@@ -57,8 +57,12 @@ test("stop orders count only rows with a CNPJ", () => {
     "21.000;2026-05-12;Golpe Invest Ltda;2026-05-13;11.222.333/0001-81;https://x;",
     "21.001;2026-05-12;Fulano;2026-05-13;123.456.789-09;https://x;",
     "21.002;2026-05-12;Sem documento;2026-05-13;;https://x;",
+    "21.003;2026-05-12;Golpe Alfa Ltda;2026-05-13;12.ABC.345/01DE-35;https://x;",
   ].join("\r\n");
-  assert.deepEqual(parseStopOrders(text), [{ cnpj: "11222333000181", act: "21.000", on: "2026-05-12" }]);
+  assert.deepEqual(parseStopOrders(text), [
+    { cnpj: "11222333000181", act: "21.000", on: "2026-05-12" },
+    { cnpj: "12ABC34501DE35", act: "21.003", on: "2026-05-12" },
+  ]);
 });
 
 test("a zip with several CSVs: the source takes its _pj file", () => {
@@ -67,4 +71,12 @@ test("a zip with several CSVs: the source takes its _pj file", () => {
   assert.deepEqual([...unzip(body).keys()], ["cad_adm_cart_pf.csv", "cad_adm_cart_pj.csv", "LEIAME.txt"]);
   assert.equal(parseRegister(adm, sourceText(adm, body))[0].category, "gestor de recursos");
   assert.throws(() => sourceText(intermed, zip({ "a.csv": "x", "b.csv": "y" })), /expected one CSV/);
+});
+
+test("every zip source names its CSV: the live zips carry extra _resp and _socios files", () => {
+  for (const [id, main, extra] of [["intermed", "cad_intermed.csv", "cad_intermed_resp.csv"], ["crowdfunding", "cad_crowdfunding.csv", "cad_crowdfunding_socios.csv"], ["coord_oferta", "cad_coord_oferta.csv", "cad_coord_oferta_resp.csv"]]) {
+    const source = CVM_SOURCES.find((s) => s.id === id);
+    assert.equal(sourceText(source, zip({ [main]: "main", [extra]: "extra" })), "main", id);
+  }
+  for (const source of CVM_SOURCES.filter((s) => s.path.endsWith(".zip"))) assert.ok(source.entry, source.id);
 });

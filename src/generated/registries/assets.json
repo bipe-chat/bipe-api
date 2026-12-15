@@ -1,0 +1,87 @@
+{
+  "$comment": "Every font, icon set, image, sticker and store screenshot that ships (bipe-chat/bipe#1673). Add an entry in the same change that adds an asset: tools/check-assets.mjs fails on a tracked asset file or an npm font package that no entry covers, and on an entry that matches nothing. path is a glob over the tracked files of repo (one * matches within a folder, ** any depth); package is an npm package in that repo's package.json. A sticker pack ships only when its entry names the rights holder and the licence.",
+  "version": 1,
+  "assets": [
+    {
+      "repo": "bipe-web",
+      "path": "src/cast/photos/*.jpg",
+      "kind": "photo",
+      "source": "made with an image model: scripts/cast.mjs (ChatGPT app, built-in image_gen); prompts in bipe-shared product/cast.json",
+      "licence": "Bipe's own, AGPL-3.0-only; no third-party rights",
+      "author": "Bipe",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-web",
+      "path": "src/cast/stickers/*.png",
+      "kind": "sticker",
+      "source": "made with an image model: Codex image_gen, white die-cut edge included (scripts/lib/callouts.mjs)",
+      "licence": "Bipe's own, AGPL-3.0-only; no third-party rights",
+      "author": "Bipe",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-web",
+      "path": "appstore/raw/**/*.png",
+      "kind": "store screenshot",
+      "source": "rendered by scripts/scene-captures.mjs from the site's phone scenes; they show the cast photos above",
+      "licence": "Bipe's own, AGPL-3.0-only; no third-party rights",
+      "author": "Bipe",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-web",
+      "package": "@fontsource-variable/nunito",
+      "kind": "font",
+      "source": "https://github.com/fontsource/font-files",
+      "licence": "OFL-1.1",
+      "author": "The Nunito Project Authors",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-web",
+      "package": "@fontsource/nunito",
+      "kind": "font",
+      "source": "https://github.com/fontsource/font-files",
+      "licence": "OFL-1.1",
+      "author": "The Nunito Project Authors",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-web",
+      "package": "allo-font",
+      "kind": "font",
+      "source": "https://github.com/joshpuckett/allo",
+      "licence": "OFL-1.1",
+      "author": "Josh Puckett",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-app",
+      "path": "ios/Phosphor/**",
+      "kind": "icon set",
+      "source": "https://github.com/phosphor-icons/core (tools/phosphor.json names the icons in use)",
+      "licence": "MIT",
+      "author": "Phosphor Icons",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-app",
+      "path": "ios/BipeKit/Sources/BipeKit/Generated/AppIcons.xcassets/**",
+      "kind": "app icon",
+      "source": "generated from bipe-shared design tokens by bipe-app tools",
+      "licence": "Bipe's own, AGPL-3.0-only; the Bipe name and logo are not covered by the licence (TRADEMARKS.md)",
+      "author": "Bipe",
+      "checked": "2026-12-09"
+    },
+    {
+      "repo": "bipe-app",
+      "path": "android/vendor/maven/**.aar",
+      "kind": "binary dependency",
+      "source": "rustls-platform-verifier-android 0.1.1 from crates.io (tools/licences.json)",
+      "licence": "Apache-2.0",
+      "author": "rustls contributors",
+      "checked": "2026-12-09"
+    }
+  ]
+}

@@ -14,6 +14,8 @@ import * as calendars from "./agenda-calendars.js";
 import * as tools from "./business-tools.js";
 import * as shopWeb from "./shop-web.js";
 import * as seats from "./business-seats.js";
+import * as chats from "./business-chats.js";
+import * as members from "./business-members.js";
 import * as catalog from "./catalog.js";
 import type { Db } from "./db.js";
 import { ApiError } from "./errors.js";
@@ -36,7 +38,7 @@ export type BusinessDeps = {
   /** Reminders and alerts (bipe#320); absent in tests. */
   pushes?: BusinessPushes;
   /** People on a work account (ADR 0251); absent in tests of other routes. */
-  people?: { mas: seats.SeatMas; attest: (attestation: z.infer<typeof AttestationBody>) => boolean };
+  people?: { mas: members.MemberMas; attest: (attestation: z.infer<typeof AttestationBody>) => boolean; serverName: string; synapse: members.MemberDeps["synapse"]; sealer: members.RecoverySealer };
 };
 
 export const CATALOG_PHOTO_PATH = /^\/v1\/me\/business\/catalog\/items\/[^/]+\/photo$/;
@@ -156,6 +158,50 @@ export function businessRoutes({ db, auth, apiUrl, siteUrl, webOrigin, clientIp,
     app.delete("/v1/me/business/seats/devices/:deviceId", async (c) => {
       const { businessId, deviceId } = await seatOwner(c);
       return c.json(await seats.removeDevice(deps, businessId, deviceId, c.req.param("deviceId")));
+    });
+
+    // Who has each customer chat (ADR 0284 phase A). Any device with a person; no owner guard.
+    const RoomId = z.string().regex(/^![^\s/]{1,254}$/);
+    const SeatRef = z.string().min(1).max(64).nullable();
+    const ChatUpdate = z.object({
+      assignee_seat_id: SeatRef,
+      expected_assignee_seat_id: SeatRef,
+      status: z.enum(["open", "waiting", "solved"]).optional(),
+    }).strict();
+    app.get("/v1/me/business/chats", async (c) => {
+      const { businessId, deviceId } = await seatCaller(c);
+      return c.json(await chats.listChats(deps, businessId, deviceId));
+    });
+    app.put("/v1/me/business/chats/:roomId", async (c) => {
+      const { businessId, deviceId } = await seatCaller(c);
+      const roomId = RoomId.safeParse(c.req.param("roomId"));
+      if (!roomId.success) throw new ApiError("bad_request", "room_id");
+      return c.json(await chats.updateChat(deps, businessId, deviceId, roomId.data, await parse(c, ChatUpdate)));
+    });
+
+    // Interno: member identities (ADR 0284 phase B). Any device with a person.
+    const memberDeps: members.MemberDeps = { db, mas: people.mas, serverName: people.serverName, synapse: people.synapse, sealer: people.sealer };
+    app.get("/v1/me/business/members", async (c) => {
+      const { businessId, deviceId } = await seatCaller(c);
+      return c.json(await members.listMembers(memberDeps, businessId, deviceId));
+    });
+    app.post("/v1/me/business/members/session", async (c) => {
+      const { businessId, deviceId } = await seatCaller(c);
+      return c.json(await members.memberSession(memberDeps, businessId, deviceId));
+    });
+    app.put("/v1/me/business/members/geral", async (c) => {
+      const { businessId, deviceId } = await seatCaller(c);
+      const { room_id } = await parse(c, z.object({ room_id: RoomId }).strict());
+      return c.json(await members.claimGeral(memberDeps, businessId, deviceId, room_id));
+    });
+    app.put("/v1/me/business/members/recovery", async (c) => {
+      const { businessId, deviceId } = await seatCaller(c);
+      const { recovery_key, replaces } = await parse(
+        c,
+        z.object({ recovery_key: z.string().min(1).max(256), replaces: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional() }).strict(),
+      );
+      await members.putRecovery(memberDeps, businessId, deviceId, recovery_key, replaces);
+      return c.body(null, 204);
     });
   }
 

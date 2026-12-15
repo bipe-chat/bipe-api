@@ -48,7 +48,7 @@ export async function returnInviteUse(db: Db, inviteId: number): Promise<void> {
   await db.query("UPDATE invites SET uses_left = uses_left + 1, used_at = NULL WHERE id = $1", [inviteId]);
 }
 
-// Personal invites: single use, 7 days, revocable while pending (docs/growth.md "Throttle").
+// Personal invites: single use, 7 days, revocable while pending ("Throttle" in the Growth document in Starlings).
 const PERSONAL_INVITE_DAYS = 7;
 
 /** An expiry date as the invite page and the link preview show it: day and month in words, Brasília time. */
@@ -249,7 +249,7 @@ export async function inviteConnections(db: Db, userId: string) {
 }
 
 /**
- * Inviters ranked by joins, for growth strategy (docs/growth.md). sent: personal invites created.
+ * Inviters ranked by joins, for growth strategy (the Growth document in Starlings). sent: personal invites created.
  * joined: people who signed up with them. downstream: everyone in the invite tree below the user.
  * Only inviters on `serverName`: the old proseio.com.br accounts stay out of the report.
  */
@@ -288,3 +288,20 @@ export async function inviterReport(db: Db, limit: number, serverName: string): 
   );
   return rows;
 }
+
+/**
+ * Deletes invites nobody used, 90 days after they expired or were revoked (bipe#402, mz 9 November 2026).
+ * A used invite stays while the account it brought in exists: the first-contact rule and the growth report
+ * read who invited whom, and account deletion clears the inviter.
+ */
+export async function pruneUnusedInvites(db: Db): Promise<number> {
+  const { rowCount } = await db.query(
+    `DELETE FROM invites i
+     WHERE COALESCE(LEAST(i.expires_at, i.revoked_at), i.expires_at) < now() - make_interval(days => $1)
+       AND NOT EXISTS (SELECT 1 FROM signups s WHERE s.invite_id = i.id)
+       AND NOT EXISTS (SELECT 1 FROM waitlist w WHERE w.invite_id = i.id)`,
+    [UNUSED_INVITE_KEEP_DAYS],
+  );
+  return rowCount ?? 0;
+}
+const UNUSED_INVITE_KEEP_DAYS = 90;

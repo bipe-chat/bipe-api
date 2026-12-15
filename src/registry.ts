@@ -19,6 +19,24 @@ export const growthRules = reg.growth as {
   events: { id: string; once: boolean; source: "api" | "synapse_db"; detail: string }[];
 };
 
+const schemeRules = reg.schemes as {
+  personAssurance: { id: string }[];
+  schemes: { class: string; assurance: string; alias?: string }[];
+};
+/** The rank of a person assurance, strongest first (registries/schemes.json personAssurance). Unknown: last. */
+export function personAssuranceOrder(assurance: string): number {
+  const i = schemeRules.personAssurance.findIndex((a) => a.id === assurance);
+  return i < 0 ? schemeRules.personAssurance.length : i;
+}
+
+/** The person badge levels, strongest first (ADR 0275, registries/schemes.json). */
+export const personLevels: string[] = schemeRules.personAssurance.flatMap((a) =>
+  schemeRules.schemes.filter((s) => s.class === "person" && s.assurance === a.id && s.alias).map((s) => s.alias!),
+);
+
+/** The size cap of a group: joined and invited members, the groups service account not counted (ADR 0253, registries/group-limits.json). */
+export const groupMaxMembers = (reg.groupLimits as { maxMembers: number }).maxMembers;
+
 /** Brand marks for resellers (ADR 0162, registries/brand-marks.json). */
 export const brandMarkRules = reg.brandMarks as { labels: string[]; maxPerAccount: number; inviteDays: number; recheckMinutes: number };
 
@@ -162,6 +180,7 @@ export const accountRules = reg.accounts as {
   recoveryClaimDays: number;
   maxPersonalAccounts: number;
   workAccountMaxPeople: number;
+  memberLocalpartPrefix: string;
   workAccountSeatWindowMinutes: number;
   deletionCooldownHours: number;
   deletionVerificationKeepDays: number;

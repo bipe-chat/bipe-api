@@ -1,3 +1,4 @@
+import { LIST_TYPES, listVersion, loadStoredLists, newestList, publishList } from "./signed-lists.js";
 import { serve } from "@hono/node-server";
 import { Hono, type Context } from "hono";
 import pg from "pg";
@@ -8,43 +9,49 @@ import { MatrixAuth, StaffGate } from "./auth.js";
 import { loadConfig } from "./config.js";
 import { migrate, openDb } from "./db.js";
 import { ApiError } from "./errors.js";
-import { availability, handleChanges, lookup, myHandle, pruneHandleChanges, removeHandle, resolve, setHandle } from "./handles.js";
-import { createPersonalInvite, inviteConnections, inviterReport, myInvites, nameInvite, previewInvite, revokePersonalInvite } from "./invites.js";
+import { availability, claimHandleMove, handleChanges, lookup, myHandle, pruneHandleChanges, pruneHandleHolds, pruneHandleMoves, removeHandle, resolve, setHandle, startHandleMove } from "./handles.js";
+import { createPersonalInvite, inviteConnections, inviterReport, myInvites, nameInvite, previewInvite, pruneUnusedInvites, revokePersonalInvite } from "./invites.js";
 import { Mas } from "./mas.js";
 import { betaLogin } from "./beta-login.js";
 import { RateLimiter } from "./ratelimit.js";
 import { SignupLimits } from "./signup-limits.js";
 import { newChallenge } from "./attest.js";
 import { refreshKeyAttestationStatus } from "./key-attest.js";
+import { passwordOnce, registerDeviceKey } from "./device-keys.js";
 import { checkInternal, mayInvite, POLICIES, policyOf, setPolicy } from "./messaging.js";
 import { Reach } from "./reach.js";
 import { ReachTiers, reachSettings } from "./reach-tiers.js";
 import { AttestationBody, checkAttestation, forgetSignupReplay, pruneSignupReplays, replaySignup, signup } from "./signup.js";
 import { requireOwnerDevice } from "./business-seats.js";
+import { forgetChat } from "./business-chats.js";
+import { isMemberId, RecoverySealer, retireMembers, sameAccount } from "./business-members.js";
 import { checkTermsVersion, recordTerms } from "./terms.js";
 import { recordAgeSignal } from "./age.js";
-import { blockMove, getDiscovery, loadPhoneKeys, LOOKUP_MAX_PER_REQUEST, lookupContacts, myPhone, PhoneHasher, rekeyPhones, runPhoneMoves, setDiscovery, unlinkPhone } from "./phones.js";
+import { blockMove, getDiscovery, loadPhoneKeys, LOOKUP_MAX_PER_REQUEST, lookupContacts, myPhone, PhoneHasher, pruneLapsedLinks, rekeyPhones, runPhoneMoves, setDiscovery, unlinkPhone } from "./phones.js";
 import { joinWaitlist, pruneWaitlist, WaitlistBody } from "./waitlist.js";
 import { countEvent, ExperimentEventBody } from "./experiments.js";
-import { addDomain, checkDomain, createClaim, getClaim, proveWithEcnpj, runScan, withdrawClaim } from "./business.js";
+import { addDomain, checkDomain, createClaim, getClaim, proveControl, runScan, withdrawClaim } from "./business.js";
 import { loadPinnedCertificates } from "./cms.js";
 import { loadIcpBrasilRoots } from "./ecnpj.js";
+import { ecnpjProof } from "./schemes-br.js";
 import { createGovbrChallenge, GOVBR_PDF_MAX_BYTES, pruneGovbrChallenges, submitGovbrDocument } from "./govbr.js";
 import { ProfileFacts } from "./profile-facts.js";
 import { Theft } from "./theft.js";
 import { deletePhoto, myProfile, publicPhoto, publicProfile, saveProfile, setPhoto } from "./profiles.js";
 import { appString, accountRules, assistantRules, legalRules, profileRules } from "./registry.js";
-import { accountStatus, cancelRecovery, claimRecovery, confirmRecoveryEmail, moveToDeviceFirst, redeemToken, removeEmail, requestRecoveryEmail, rotateRecoveryToken, setEmail, setPin, verifyEmail, verifyPin, type AccountDeps } from "./accounts.js";
+import { accountStatus, cancelRecovery, claimRecovery, confirmRecoveryEmail, moveToDeviceFirst, redeemToken, removeEmail, requestRecoveryEmail, rotateRecoveryToken, setEmail, setPin, startPinReset, verifyEmail, verifyPin, type AccountDeps } from "./accounts.js";
 import { Mailer } from "./mailer.js";
 import { PinHasher, SECRET_PATTERN, secretHash } from "./secrets.js";
 import { Growth, growthNumbers } from "./growth.js";
 import { Visits } from "./visits.js";
 import { researchRoutes } from "./research/routes.js";
-import { finishWebLink, Geo, signOutWebLinks } from "./weblink.js";
+import { finishWebLink, Geo, signOutDevice, signOutOtherDevices, signOutWebLinks } from "./weblink.js";
 import { staffGrowth } from "./staff-report.js";
-import { recordKeychainMove } from "./transfer.js";
+import { pruneKeychainMoves, recordKeychainMove } from "./transfer.js";
 import { cancelDeletion, DELETION_TICK_MS, pruneDeletions, requestDeletion, runDueDeletions, type DeletionDeps } from "./deletion.js";
+import { pruneDeletionLog } from "./deletion-log.js";
 import { deleteLocalMedia, SynapseAdmin } from "./synapse-admin.js";
+import { CAPACITY_SAMPLE_PATH, CapacitySample, capacityReport, checkAlerts, pruneCapacity, recordSample } from "./capacity.js";
 import { accountCount, businessReport, experimentsReport, StaffReports, waitlistReport } from "./staff-reports.js";
 import { exportData } from "./export.js";
 import { Badges } from "./badges.js";
@@ -53,12 +60,14 @@ import { BODY_MAX_BYTES, getBugReport, listBugReports, pruneBugReports, readBugR
 import { Intake, verifyIntakeSignature } from "./intake.js";
 import { SupportBot } from "./support.js";
 import { NewsBot } from "./news.js";
+import { langFromHeader, UserLanguages } from "./user-language.js";
 import { startCvmRefresh } from "./cvm.js";
 import { currentBanner } from "./banner.js";
 import { groupLinkPreviewHtml, invitePreviewHtml } from "./invite-preview.js";
 import { GroupLinks, MatrixGroupRooms, pruneGroupLinks } from "./group-links.js";
 import { MEDIA_ID, VoiceMedia } from "./voice-media.js";
 import { type DevicePushDeps, pushToDevices } from "./device-push.js";
+import { NOTIFY_PATH, relayNotify } from "./push-filter.js";
 import { getWorkHours, setWorkHours } from "./work-hours.js";
 import { getNotificationPrefs, pushJoin, setNotificationPrefs } from "./notification-prefs.js";
 import { APP_IDS, finishWebFlow, isProvider, linkAccount, Links, type LinkDeps, newNonce, pruneLinks, recoverWithLink, startWebFlow, unlinkAccount, type Provider } from "./links.js";
@@ -69,6 +78,9 @@ import { businessPushes, runBusinessPushes } from "./business-pushes.js";
 import { orderHousekeeping } from "./orders.js";
 import { assistantFacts, oneAssistant } from "./assistants.js";
 import { handleMcp, MCP_MAX_BODY_BYTES } from "./mcp.js";
+import { FeedReportForm, pruneFeedReports, reportAlert, reportPost } from "./feed-reports.js";
+import { FeedPostBody, feedOfRoom, MyFeedBody, myFeed, setMyFeed, type FeedRoomState, type FeedStatus, feedPageHtml, feedRss, postPageHtml, postUrl, publicFeedJson, publish, readFeed, readPost, removeOwnPost } from "./feeds.js";
+import { SiteChromeCache } from "./site-chrome.js";
 import { queueHousekeeping } from "./queue.js";
 import { quoteHousekeeping } from "./quotes.js";
 import { businessRoutes, CATALOG_PHOTO_PATH } from "./business-routes.js";
@@ -90,6 +102,8 @@ if (phoneKeys.current && phoneKeys.previous && phoneKeys.current !== phoneKeys.p
 const invitePolicy = { perUser: config.INVITES_PER_USER, respawnDays: config.INVITE_RESPAWN_DAYS };
 const growth = new Growth(db, { secret: config.BIPE_GROWTH_HMAC_SECRET, synapseUrl: config.SYNAPSE_DATABASE_URL, serverName: config.SERVER_NAME, skipUsers: [config.SUPPORT_USER_ID, config.NEWS_USER_ID, config.GROUPS_USER_ID] });
 const news = new NewsBot(db, config);
+// ADR 0298, bipe#1567: the app's language from Accept-Language; a change renames the user's news room.
+const languages = new UserLanguages(db, (userId, lang) => news.relabel(userId, lang));
 // First-contact outcomes (bipe#845): off without BIPE_GROWTH_HMAC_SECRET; reports need SYNAPSE_DATABASE_URL.
 const reach = new Reach(db, { secret: config.BIPE_GROWTH_HMAC_SECRET, synapseUrl: config.SYNAPSE_DATABASE_URL, serverName: config.SERVER_NAME });
 // Synapse admin API (account deletion, voice audio expiry, device pushes). Null without SYNAPSE_ADMIN_TOKEN.
@@ -127,6 +141,7 @@ console.log(`badges: ${badges.state}`);
 // Reach tiers and the first-contact budget (bipe#851). Budgets and thresholds: REACH_* in the environment.
 const reachTiers = new ReachTiers(db, reach, reachSettings(config), (id) => badges.verifiedBrand(id));
 console.log(`first-contact budget: ${reachTiers.state}`);
+const siteChrome = new SiteChromeCache(config.PUBLIC_SITE_URL);
 const brandMarks = new BrandMarks(db, (id) => badges.verifiedBrand(id), config.PUBLIC_SITE_URL);
 console.log(`problem reports: stored; starlings intake: ${intake.enabled ? "on" : "off (no STARLINGS_APP_INTAKE_KEY)"}`);
 console.log(`visit report: ${visits.enabled ? "on" : "off (no UMAMI_DATABASE_URL)"}`);
@@ -170,6 +185,9 @@ const limits = {
   events: new RateLimiter(30, 3_600_000),
   profile: new RateLimiter(60, 60_000),
   profilePhoto: new RateLimiter(120, 60_000),
+  feed: new RateLimiter(120, 60_000),
+  feedPost: new RateLimiter(30, 3_600_000),
+  feedReport: new RateLimiter(10, 3_600_000),
   badge: new RateLimiter(120, 60_000),
   accountType: new RateLimiter(300, 60_000),
   setProfile: new RateLimiter(30, 3_600_000),
@@ -181,9 +199,14 @@ const limits = {
   // Device-first accounts (ADR 0057). The PIN limit (5 wrong in total) is in the database; these limit cost and spam.
   pinSet: new RateLimiter(10, 3_600_000),
   pinCheck: new RateLimiter(10, 3_600_000),
+  pinReset: new RateLimiter(3, 3_600_000),
   credentials: new RateLimiter(5, 3_600_000),
   emailSet: new RateLimiter(5, 3_600_000),
   keychainMove: new RateLimiter(20, 3_600_000),
+  // ADR 0283: a phone registers its key after each new session, and asks for a password at each link approval.
+  deviceKey: new RateLimiter(20, 3_600_000),
+  passwordOnceChallenge: new RateLimiter(20, 3_600_000),
+  passwordOnce: new RateLimiter(10, 3_600_000),
   approvalNudge: new RateLimiter(accountRules.approvalNudgeMaxPerHour, 3_600_000),
   voiceMedia: new RateLimiter(120, 3_600_000),
   keptMedia: new RateLimiter(120, 3_600_000),
@@ -208,6 +231,7 @@ const limits = {
   // Web sign-in approval (ADR 0118).
   webLinkFinish: new RateLimiter(20, 3_600_000),
   webLinkPlace: new RateLimiter(60, 3_600_000),
+  deviceSignOut: new RateLimiter(20, 3_600_000),
   // Problem reports (bipe#367).
   bugReport: new RateLimiter(10, 3_600_000),
   bugReportGlobal: new RateLimiter(500, 3_600_000),
@@ -216,6 +240,8 @@ const limits = {
   newsSwitch: new RateLimiter(20, 3_600_000),
   starlingsReply: new RateLimiter(600, 3_600_000),
   banner: new RateLimiter(120, 60_000),
+  signedLists: new RateLimiter(120, 60_000),
+  signedListPosts: new RateLimiter(10, 60_000),
   assistant: new RateLimiter(120, 60_000),
   assistantResolve: new RateLimiter(60, 60_000),
   mcp: new RateLimiter(60, 60_000),
@@ -238,6 +264,7 @@ const limits = {
 
 // CNPJ verification (ADR 0042): pinned ICP-Brasil roots, and a registry scan for claims waiting on it.
 const icpBrasilRoots = loadIcpBrasilRoots(config.ICP_BRASIL_ROOTS_DIR);
+const ecnpj = ecnpjProof(icpBrasilRoots);
 console.log(`icp-brasil roots: ${icpBrasilRoots.length}`);
 // gov.br signed challenge (bipe#543): pinned gov.br roots, not ICP-Brasil.
 const govbrRoots = loadPinnedCertificates(config.GOVBR_ROOTS_DIR);
@@ -248,6 +275,24 @@ const pruneGovbr = () =>
     .catch((e) => console.error(`govbr prune failed: ${(e as Error).message}`));
 pruneGovbr();
 setInterval(pruneGovbr, 24 * 3_600_000).unref();
+// Retention limits of bipe#402 (mz, 9 November 2026): lapsed phone links and invites nobody used.
+const pruneRetention = () =>
+  void Promise.all([pruneLapsedLinks(db), pruneUnusedInvites(db), pruneKeychainMoves(db), pruneHandleHolds(db), pruneHandleMoves(db)])
+    .then(([links, invites, keychain, holds, moves]) => {
+      const total = links + invites + keychain + holds + moves;
+      return total > 0 && console.log(`retention: ${links} lapsed phone links, ${invites} unused invites, ${keychain} keychain moves, ${holds} handle holds, ${moves} handle move codes pruned`);
+    })
+    .catch((e) => console.error(`retention prune failed: ${(e as Error).message}`));
+pruneRetention();
+setInterval(pruneRetention, 24 * 3_600_000).unref();
+// Feed reports and the action log go after 2 years (bipe#1180).
+const pruneFeedReportRows = () => void pruneFeedReports(db).catch((e) => console.error(`feed report prune failed: ${(e as Error).message}`));
+pruneFeedReportRows();
+setInterval(pruneFeedReportRows, 24 * 3_600_000).unref();
+// Signed list versions that came in after this image was built (bipe-chat/bipe#1242), and those a second pod took.
+const loadLists = () => void loadStoredLists(db).catch((e) => console.error(`signed list load failed: ${(e as Error).message}`));
+await loadStoredLists(db);
+setInterval(loadLists, 5 * 60_000).unref();
 const pruneLinkRows = () =>
   void pruneLinks(db).catch((e) => console.error(`link prune failed: ${(e as Error).message}`));
 pruneLinkRows();
@@ -266,6 +311,9 @@ const pruneChanges = () =>
     .catch((e) => console.error(`handle change prune failed: ${(e as Error).message}`));
 pruneChanges();
 setInterval(pruneChanges, 24 * 3_600_000).unref();
+// Interno (ADR 0284): deactivate the member identities of seats that ended. Off without the Synapse admin token: the
+// rows wait, and the fence still holds them inside their account.
+setInterval(() => void retireMembers({ db, mas, serverName: config.SERVER_NAME, synapse: synapseAdmin }).catch(() => {}), 60_000).unref();
 const pruneReplays = () =>
   void pruneSignupReplays(db)
     .then((n) => n > 0 && console.log(`signup replays pruned: ${n}`))
@@ -310,6 +358,11 @@ const pruneReports = () =>
     .catch((e) => console.error(`problem report prune failed: ${(e as Error).message}`));
 pruneReports();
 setInterval(pruneReports, 24 * 3_600_000).unref();
+const capacityLimits = { memory: config.CAPACITY_ALERT_MEMORY, disk: config.CAPACITY_ALERT_DISK, cpu: config.CAPACITY_ALERT_CPU };
+console.log(`capacity alerts: ${support.enabled && config.CAPACITY_ALERT_USERS.length > 0 ? `on, ${config.CAPACITY_ALERT_USERS.length} staff` : "off (no CAPACITY_ALERT_USERS or support bot off)"}`);
+const pruneCapacityJob = () => void pruneCapacity(db).catch((e) => console.error(`capacity prune failed: ${(e as Error).message}`));
+pruneCapacityJob();
+setInterval(pruneCapacityJob, 24 * 3_600_000).unref();
 // Retries for Starlings intake lines that failed. A new line is sent at once.
 setInterval(() => void intake.flush(), 60_000).unref();
 void intake.flush();
@@ -348,13 +401,14 @@ const deletions: DeletionDeps = {
   synapse: synapseAdmin,
   bugReportsDir: config.BUG_REPORTS_DIR,
   serviceUsers: [config.SUPPORT_USER_ID, config.NEWS_USER_ID, config.GROUPS_USER_ID],
+  deletionLogDir: config.DELETION_LOG_DIR,
 };
 console.log(`account deletion job: ${deletions.synapse ? "on" : "off (no SYNAPSE_ADMIN_TOKEN): requests wait"}`);
 const deletionJob = () => void runDueDeletions(deletions).catch((e) => console.error(`deletion job failed: ${(e as Error).message}`));
 setInterval(deletionJob, DELETION_TICK_MS).unref();
 const pruneDeletionRecords = () =>
-  void pruneDeletions(db)
-    .then((n) => n > 0 && console.log(`deletion records pruned: ${n}`))
+  void Promise.all([pruneDeletions(db), pruneDeletionLog(config.DELETION_LOG_DIR)])
+    .then(([n, lines]) => (n > 0 || lines > 0) && console.log(`deletion records pruned: ${n}, deletion log lines pruned: ${lines}`))
     .catch((e) => console.error(`deletion prune failed: ${(e as Error).message}`));
 pruneDeletionRecords();
 setInterval(pruneDeletionRecords, 24 * 3_600_000).unref();
@@ -432,10 +486,12 @@ const AgeBody = z.object({
 });
 const SignupResumeBody = z.object({ signup_key: z.string().regex(SECRET_PATTERN) });
 const HandleBody = z.object({ handle: z.string().max(64) });
+const HandleMoveClaimBody = z.object({ code: z.string().min(8).max(64) });
 const PinBody = z.object({ pin: PinField });
 // bipe-chat/bipe#908: changing the PIN needs the current one when the account has a PIN.
 const PinChangeBody = z.object({ pin: PinField, old_pin: PinField.nullish() });
-const EmailBody = z.object({ email: z.email().max(254), lang: Lang.default("pt") });
+const EmailBody = z.object({ email: z.email().max(254), lang: Lang.default("pt"), pin: PinField.optional() });
+const EmailRemoveBody = z.object({ pin: PinField.optional() });
 const TokenBody = z.object({ token: SecretField });
 const RedeemBody = z.object({ recovery_token: SecretField, pin: PinField });
 const RecoveryEmailBody = z.object({ email: z.email().max(254) });
@@ -495,12 +551,15 @@ const govbrBody = bodyLimit({ maxSize: GOVBR_PDF_MAX_BYTES, onError: (c) => c.js
 // An ignore list (bipe#845) can hold many IDs; only the Synapse module calls this route.
 const ignoredBody = bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ error: "bad_request", reason: "too_large" }, 413) });
 const photoBody = bodyLimit({ maxSize: profileRules.photoMaxBytes, onError: (c) => c.json({ error: "photo_invalid", reason: "too_large" }, 413) });
+// Routes with a body limit of their own: the 16 KB default ran first and refused a larger body (10 Nov audit, bipe#1361).
+const OWN_BODY_LIMIT_PATHS = new Set([...LIST_TYPES.map((typ) => `/v1/${typ}`), "/v1/mcp"]);
 app.use("*", (c, next) => {
+  if (OWN_BODY_LIMIT_PATHS.has(c.req.path)) return next();
   if (c.req.path === BUG_REPORT_PATH) return reportBody(c, next);
   if (c.req.path === "/v1/me/business/ecnpj") return signatureBody(c, next);
   if (c.req.path === PHOTO_PATH || CATALOG_PHOTO_PATH.test(c.req.path)) return photoBody(c, next);
   if (GOVBR_DOCUMENT_PATH.test(c.req.path)) return govbrBody(c, next);
-  if (c.req.path === "/internal/v1/first-contacts/ignored") return ignoredBody(c, next);
+  if (c.req.path === "/internal/v1/first-contacts/ignored" || c.req.path === CAPACITY_SAMPLE_PATH) return ignoredBody(c, next);
   return smallBody(c, next);
 });
 
@@ -520,6 +579,23 @@ const webCors = cors({
 app.use("/v1/*", (c, next) =>
   c.req.header("origin") === webOrigin && !c.req.path.startsWith("/v1/admin/") ? webCors(c, next) : next(),
 );
+
+// ADR 0298: after a request with an access token of this homeserver succeeds, the app's language (Accept-Language)
+// is stored when it changed. The route's own auth call filled the token cache, so this costs no second whoami.
+// Staff routes, OpenID tokens of other servers and failed requests change nothing; a failure here never fails the request.
+app.use("/v1/*", async (c, next) => {
+  await next();
+  const lang = langFromHeader(c.req.header("accept-language"));
+  const authorization = c.req.header("authorization");
+  if (!lang || !authorization || c.res.status >= 400 || c.req.header("x-matrix-server-name") !== undefined) return;
+  if (c.req.path.startsWith("/v1/admin/")) return;
+  try {
+    const { userId } = await auth.session(authorization);
+    await languages.observe(userId, lang);
+  } catch {
+    // An invalid token or a database error: the language waits for the next request.
+  }
+});
 
 /** Core routes (ADR 0168, bipe-chat/bipe#646): a token of this homeserver, or an OpenID token with X-Matrix-Server-Name. */
 function coreSession(c: Context): Promise<{ userId: string; deviceId: string | null }> {
@@ -562,6 +638,34 @@ app.get("/v1/signup/config", (c) => {
   c.header("cache-control", "public, max-age=300");
   return c.json({ invite_required: config.SIGNUP_INVITE_REQUIRED, terms_version: legalRules.legalVersion });
 });
+
+// Signed lists (bipe#645, bipe-shared docs/signed-lists.md). No auth: anyone can read the lists and their public log.
+// A list is at most a few KB; the apps refuse more than 256 KB.
+const listBody = bodyLimit({ maxSize: 256 * 1024, onError: (c) => c.json({ error: "bad_request", reason: "too_large" }, 413) });
+for (const typ of LIST_TYPES) {
+  // No auth: only the list signers can make an envelope that passes (bipe-chat/bipe#1242).
+  app.post(`/v1/${typ}`, listBody, async (c) => {
+    limits.signedListPosts.check(clientIp(c));
+    const version = await publishList(db, typ, await c.req.text(), Math.floor(Date.now() / 1000));
+    return c.json({ version });
+  });
+  app.get(`/v1/${typ}`, (c) => {
+    limits.signedLists.check(clientIp(c));
+    const envelope = newestList(typ);
+    if (!envelope) throw new ApiError("not_found");
+    c.header("cache-control", "public, max-age=300");
+    c.header("content-type", "application/json");
+    return c.body(envelope);
+  });
+  app.get(`/v1/${typ}/versions/:version`, (c) => {
+    limits.signedLists.check(clientIp(c));
+    const envelope = listVersion(typ, c.req.param("version"));
+    if (!envelope) throw new ApiError("not_found");
+    c.header("cache-control", "public, max-age=86400, immutable");
+    c.header("content-type", "application/json");
+    return c.body(envelope);
+  });
+}
 
 // Remote critical banner (ADR 0117, bipe#386). No auth: the apps read it on launch and on foreground.
 app.get("/v1/banner", async (c) => {
@@ -632,6 +736,16 @@ app.put("/v1/me/pin", async (c) => {
   return c.body(null, 204);
 });
 
+// ADR 0283 rule 13 (bipe#1350): the biometric owner check ran on the phone. The new PIN waits like the email path.
+const PinResetBody = z.object({ new_pin: PinField });
+app.post("/v1/me/pin/reset", async (c) => {
+  const userId = await ownerOf(c);
+  limits.pinReset.check(userId);
+  const { new_pin } = await parse(c, PinResetBody);
+  c.header("cache-control", "no-store");
+  return c.json(await startPinReset(accounts, userId, new_pin), 202);
+});
+
 app.post("/v1/me/pin/check", async (c) => {
   const userId = await ownerOf(c);
   limits.pinCheck.check(userId);
@@ -654,6 +768,31 @@ app.post("/v1/web-link/sign-out", async (c) => {
   const { userId, deviceId } = await auth.session(c.req.header("authorization"));
   limits.webLinkFinish.check(userId);
   return c.json({ signed_out: await signOutWebLinks(mas, db, userId, deviceId) });
+});
+
+// Aparelhos e assistentes (ADR 0291, bipe#1480): the phone signs out one device or all others, after its biometric
+// check. Company accounts: owner only (ownerOf). Never log a device ID.
+const DeviceIdParam = z.string().min(1).max(255).regex(/^[\x21-\x7e]+$/);
+async function masIdOf(userId: string): Promise<string> {
+  const user = await mas.userByUsername(userId.slice(1).split(":")[0]!);
+  if (!user) throw new ApiError("unauthorized");
+  return user.id;
+}
+app.delete("/v1/me/devices/:deviceId", async (c) => {
+  const { userId, deviceId } = await auth.session(c.req.header("authorization"));
+  await requireOwnerDevice({ db, mas }, userId, deviceId);
+  limits.deviceSignOut.check(userId);
+  const target = DeviceIdParam.safeParse(c.req.param("deviceId"));
+  if (!target.success) throw new ApiError("bad_request", "device_id");
+  await signOutDevice(mas, db, await masIdOf(userId), userId, deviceId, target.data);
+  return c.body(null, 204);
+});
+
+app.post("/v1/me/devices/sign-out-others", async (c) => {
+  const { userId, deviceId } = await auth.session(c.req.header("authorization"));
+  await requireOwnerDevice({ db, mas }, userId, deviceId);
+  limits.deviceSignOut.check(userId);
+  return c.json({ signed_out: await signOutOtherDevices(mas, db, await masIdOf(userId), userId, deviceId) });
 });
 
 app.get("/v1/web-link/place", async (c) => {
@@ -690,6 +829,42 @@ app.post("/v1/me/keychain-move", async (c) => {
   return c.body(null, 204);
 });
 
+// ADR 0283 (bipe#1351): phones keep no hidden password. The device comes from the access token, never the body.
+const DeviceKeyBody = z.object({ public_key: z.string().min(1).max(512) });
+const PasswordOnceBody = z.object({
+  device_id: z.string().min(1).max(255),
+  challenge: z.string().min(1).max(128),
+  signature: z.string().min(1).max(512),
+});
+
+app.post("/v1/me/device-key", async (c) => {
+  const { userId, deviceId } = await auth.session(c.req.header("authorization"));
+  if (!deviceId) throw new ApiError("bad_request", "device_required");
+  limits.deviceKey.check(userId);
+  const { public_key } = await parse(c, DeviceKeyBody);
+  await registerDeviceKey(db, userId, deviceId, public_key);
+  return c.body(null, 204);
+});
+
+app.post("/v1/me/password-once/challenge", async (c) => {
+  const userId = await ownerOf(c);
+  limits.passwordOnceChallenge.check(userId);
+  c.header("cache-control", "no-store");
+  return c.json({ challenge: newChallenge() });
+});
+
+app.post("/v1/me/password-once", async (c) => {
+  const { userId, deviceId } = await auth.session(c.req.header("authorization"));
+  if (!deviceId) throw new ApiError("bad_request", "device_required");
+  // A company account: only an owner device gets the password (ADR 0251 point 11).
+  await requireOwnerDevice({ db, mas }, userId, deviceId);
+  limits.passwordOnce.check(userId);
+  const body = await parse(c, PasswordOnceBody);
+  if (body.device_id !== deviceId) throw new ApiError("bad_request", "device_id");
+  c.header("cache-control", "no-store");
+  return c.json(await passwordOnce(accounts, userId, deviceId, body.challenge, body.signature));
+});
+
 // bipe#628: a new device waits for approval; push a nudge to the account's other Bipe Next devices.
 app.post("/v1/me/approval-nudge", async (c) => {
   const { userId, deviceId } = await auth.session(c.req.header("authorization"));
@@ -702,14 +877,15 @@ app.post("/v1/me/approval-nudge", async (c) => {
 app.put("/v1/me/email", async (c) => {
   const userId = await ownerOf(c);
   limits.emailSet.check(userId);
-  const { email, lang } = await parse(c, EmailBody);
-  await setEmail(accounts, userId, email, lang);
+  const { email, lang, pin } = await parse(c, EmailBody);
+  await setEmail(accounts, userId, email, lang, pin);
   return c.body(null, 202);
 });
 
 app.delete("/v1/me/email", async (c) => {
   const userId = await ownerOf(c);
-  await removeEmail(accounts, userId);
+  const body = await parse(c, EmailRemoveBody.optional());
+  await removeEmail(accounts, userId, body?.pin);
   return c.body(null, 204);
 });
 
@@ -1019,6 +1195,12 @@ app.post(BUG_REPORT_PATH, async (c) => {
   return c.json(await submitBugReport(bugReports, userId, form));
 });
 
+// Push gateway in front of Sygnal (bipe#1063 point 3, ADR 0284 point 23): the edge sends Synapse's pushes for
+// push.bipe.net.br here. No auth, like Sygnal: the filter only drops devices, it never adds one.
+app.post(NOTIFY_PATH, async (c) =>
+  relayNotify({ db, pushers: devicePush.pushers, sygnalUrl: devicePush.sygnalUrl }, await c.req.text()),
+);
+
 // Called by the Synapse module before every invite. Caddy does not route /internal/*.
 app.post("/internal/v1/may-invite", async (c) => {
   checkInternal(c.req.header("x-bipe-internal"), config.BIPE_INTERNAL_SECRET);
@@ -1028,6 +1210,12 @@ app.post("/internal/v1/may-invite", async (c) => {
   // people who asked with a group link.
   if (inviter === config.SUPPORT_USER_ID || inviter === config.NEWS_USER_ID || inviter === config.GROUPS_USER_ID) {
     return c.json({ allow: true, policy: await policyOf(db, invitee) });
+  }
+  // Interno (ADR 0284 point 8): a member identity meets only member identities of its own work account, and those
+  // invites never count as first contacts. The Synapse fence refuses the rest before this call.
+  if (isMemberId(inviter, config.SERVER_NAME) || isMemberId(invitee, config.SERVER_NAME)) {
+    const allow = isMemberId(inviter, config.SERVER_NAME) && isMemberId(invitee, config.SERVER_NAME) && (await sameAccount(db, inviter, invitee));
+    return c.json({ allow, policy: "everyone" });
   }
   // bipe#851: reason reach_limit when the inviter's first-contact budget is used; the module answers M_LIMIT_EXCEEDED.
   return c.json(await mayInvite(db, inviter, invitee, shares_room, { reach, tiers: reachTiers, roomId: room_id ?? null }));
@@ -1055,6 +1243,8 @@ app.post("/internal/v1/first-contacts/membership", async (c) => {
   checkInternal(c.req.header("x-bipe-internal"), config.BIPE_INTERNAL_SECRET);
   const { room_id, user_id, membership } = await parse(c, MemberChangeBody);
   await reach.membership(room_id, user_id, membership);
+  // A work account that leaves a customer chat drops its record (ADR 0284).
+  if (membership === "leave") await forgetChat(db, user_id, room_id);
   // A JSON body: the module's client parses every answer as JSON.
   return c.json({});
 });
@@ -1063,6 +1253,19 @@ app.post("/internal/v1/first-contacts/ignored", async (c) => {
   checkInternal(c.req.header("x-bipe-internal"), config.BIPE_INTERNAL_SECRET);
   const { user_id, ignored_users } = await parse(c, IgnoredUsersBody);
   await reach.ignored(user_id, ignored_users);
+  return c.json({});
+});
+
+// Capacity sample (ADR 0285, bipe#1312) from the probe CronJob (src/capacity-probe.ts). Machine numbers only.
+app.post(CAPACITY_SAMPLE_PATH, async (c) => {
+  checkInternal(c.req.header("x-bipe-internal"), config.BIPE_INTERNAL_SECRET);
+  const sample = await parse(c, CapacitySample);
+  const fresh = await recordSample(db, sample);
+  // Alerts (bipe#1313) run after the answer: a failed send never fails the sample, and the next sample tries again.
+  if (support.enabled && config.CAPACITY_ALERT_USERS.length > 0) {
+    void checkAlerts(db, sample, fresh, capacityLimits, (body) => support.staffAlert(config.CAPACITY_ALERT_USERS, body))
+      .catch((e) => console.error(`capacity alert failed: ${(e as Error).message}`));
+  }
   return c.json({});
 });
 
@@ -1166,12 +1369,13 @@ const StarlingsReplyBody = z.object({
   author: z.object({ name: z.string().max(120) }),
 });
 app.post("/v1/support/starlings", async (c) => {
-  limits.starlingsReply.check("all");
   if (!config.STARLINGS_APP_INTAKE_KEY) throw new ApiError("support_unavailable");
   const raw = await c.req.text();
   if (!verifyIntakeSignature(config.STARLINGS_APP_INTAKE_KEY, "reply", c.req.header("x-starlings-timestamp"), c.req.header("x-starlings-signature"), raw)) {
     throw new ApiError("unauthorized");
   }
+  // After the signature (bipe-chat/bipe#1372): an unsigned request never uses the budget of signed replies.
+  limits.starlingsReply.check("all");
   let json: unknown;
   try {
     json = JSON.parse(raw);
@@ -1335,6 +1539,102 @@ app.get("/v1/profiles/:handle/photo", async (c) => {
   });
 });
 
+// Public feed at bipe.chat/@handle (ADR 0280, ADR 0281, bipe-chat/bipe#1177). Public reads set no cookie. The edge sends
+// /@handle, /@handle/p/{id} and /@handle/rss to the /v1/web/feed routes, and shows the static profile page on a 404.
+const feedRooms: FeedRoomState = {
+  roomState: async (roomId) => {
+    if (!synapseAdmin) throw new ApiError("internal", "feed_unavailable");
+    return synapseAdmin.roomState(roomId);
+  },
+};
+const feedHeaders = (c: Context, status: FeedStatus) => {
+  // Short cache, so a removed post leaves fast. A test feed is noindex (Public Canal gate closed).
+  c.header("cache-control", "public, max-age=30");
+  c.header("x-content-type-options", "nosniff");
+  if (status === "test") c.header("x-robots-tag", "noindex, nofollow");
+};
+
+app.use("/v1/feeds/*", cors({ origin: siteAndWeb, allowMethods: ["GET"] }));
+
+app.get("/v1/feeds/:handle", async (c) => {
+  limits.feed.check(clientIp(c));
+  const view = await readFeed(db, badges, config.PUBLIC_SITE_URL, config.PUBLIC_API_URL, c.req.param("handle"), c.req.query("before"));
+  feedHeaders(c, view.status);
+  return c.json(publicFeedJson(view));
+});
+
+app.get("/v1/feeds/:handle/posts/:id", async (c) => {
+  limits.feed.check(clientIp(c));
+  const view = await readPost(db, badges, config.PUBLIC_SITE_URL, config.PUBLIC_API_URL, c.req.param("handle"), c.req.param("id"));
+  feedHeaders(c, view.status);
+  return c.json(view.post);
+});
+
+app.get("/v1/web/feed/:handle", async (c) => {
+  limits.feed.check(clientIp(c));
+  const view = await readFeed(db, badges, config.PUBLIC_SITE_URL, config.PUBLIC_API_URL, c.req.param("handle"), c.req.query("before"));
+  feedHeaders(c, view.status);
+  return c.html(feedPageHtml(config.PUBLIC_SITE_URL, view, await siteChrome.get()));
+});
+
+app.get("/v1/web/feed/:handle/p/:id", async (c) => {
+  limits.feed.check(clientIp(c));
+  const view = await readPost(db, badges, config.PUBLIC_SITE_URL, config.PUBLIC_API_URL, c.req.param("handle"), c.req.param("id"));
+  feedHeaders(c, view.status);
+  const report = { apiUrl: config.PUBLIC_API_URL, reported: c.req.query("denuncia") === "1" };
+  return c.html(postPageHtml(config.PUBLIC_SITE_URL, view, await siteChrome.get(), report));
+});
+
+// A report from the post page (bipe#1180): a plain form post, 303 back to the post. No reporter, no address is kept.
+app.post("/v1/web/feed/:handle/p/:id/report", async (c) => {
+  limits.feedReport.check(clientIp(c));
+  const form = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>);
+  const parsed = FeedReportForm.safeParse(form);
+  if (!parsed.success) throw new ApiError("bad_request", "reason");
+  const report = await reportPost(db, c.req.param("handle"), c.req.param("id"), parsed.data.reason);
+  if (support.enabled && config.CAPACITY_ALERT_USERS.length > 0) {
+    void support.staffAlert(config.CAPACITY_ALERT_USERS, reportAlert(config.PUBLIC_SITE_URL, report))
+      .catch((e) => console.error(`feed report alert failed: ${(e as Error).message}`));
+  }
+  return c.redirect(`${postUrl(config.PUBLIC_SITE_URL, report.handle, report.postId)}?denuncia=1`, 303);
+});
+
+app.get("/v1/web/feed/:handle/rss", async (c) => {
+  limits.feed.check(clientIp(c));
+  const view = await readFeed(db, badges, config.PUBLIC_SITE_URL, config.PUBLIC_API_URL, c.req.param("handle"));
+  feedHeaders(c, view.status);
+  return c.body(feedRss(config.PUBLIC_SITE_URL, view), 200, { "content-type": "application/rss+xml; charset=utf-8" });
+});
+
+app.get("/v1/me/feed", async (c) => {
+  const userId = await auth.userId(c.req.header("authorization"));
+  return c.json(await myFeed(db, config.PUBLIC_SITE_URL, userId));
+});
+
+app.put("/v1/me/feed", async (c) => {
+  const userId = await ownerOf(c);
+  return c.json(await setMyFeed(db, config.PUBLIC_SITE_URL, userId, (await parse(c, MyFeedBody)).enabled));
+});
+
+app.get("/v1/me/feed/rooms/:roomId", async (c) => {
+  const userId = await auth.userId(c.req.header("authorization"));
+  limits.feed.check(userId);
+  return c.json(await feedOfRoom(db, feedRooms, config.PUBLIC_SITE_URL, userId, c.req.param("roomId")));
+});
+
+app.post("/v1/me/feed/posts", async (c) => {
+  const userId = await auth.userId(c.req.header("authorization"));
+  limits.feedPost.check(userId);
+  const body = await parse(c, FeedPostBody);
+  return c.json(await publish(db, feedRooms, config.PUBLIC_SITE_URL, userId, body.text), 201);
+});
+
+app.delete("/v1/me/feed/posts/:id", async (c) => {
+  const userId = await auth.userId(c.req.header("authorization"));
+  await removeOwnPost(db, feedRooms, userId, c.req.param("id"));
+  return c.body(null, 204);
+});
+
 // Badges (bipe#399, ADR 0123). Public: anyone who sees a message may check the sender's seal. Apps verify the
 // envelope locally and never trust the status alone.
 app.use("/v1/badges/*", cors({ origin: siteAndWeb, allowMethods: ["GET"] }));
@@ -1349,6 +1649,15 @@ app.get("/v1/badges/:userId", async (c) => {
   if (result.status === 410) return c.json({ reason: result.reason }, 410);
   if (result.status === 404) throw new ApiError("not_found");
   return c.json(result.envelope);
+});
+
+// Every proof of an account, strongest first (ADR 0275). Public like the badge. A theft mark or a revoke empties it.
+app.get("/v1/badges/:userId/proofs", async (c) => {
+  limits.badge.check(clientIp(c));
+  const userId = c.req.param("userId");
+  c.header("cache-control", "public, max-age=300");
+  if (!/^@[^:\s]{1,255}:[^\s]{1,255}$/.test(userId)) return c.json({ badges: [] });
+  return c.json({ badges: await badges.proofsFor(userId) });
 });
 
 // Assistants as chat members (ADR 0210, bipe#867). Public like the badge: anyone who sees the account may check it.
@@ -1443,7 +1752,7 @@ app.put("/v1/me/profile", async (c) => {
 });
 
 app.put(PHOTO_PATH, async (c) => {
-  const userId = await auth.userId(c.req.header("authorization"));
+  const userId = await ownerOf(c);
   limits.setProfilePhoto.check(userId);
   if (c.req.header("content-type")?.split(";")[0]?.trim() !== "image/jpeg") throw new ApiError("photo_invalid", "not_jpeg");
   const body = new Uint8Array(await c.req.arrayBuffer());
@@ -1451,7 +1760,7 @@ app.put(PHOTO_PATH, async (c) => {
 });
 
 app.delete(PHOTO_PATH, async (c) => {
-  const userId = await auth.userId(c.req.header("authorization"));
+  const userId = await ownerOf(c);
   return c.json(await deletePhoto(db, config.PUBLIC_API_URL, userId));
 });
 
@@ -1470,6 +1779,19 @@ app.delete("/v1/me/handle", async (c) => {
   const userId = await ownerOf(c);
   limits.setHandle.check(userId);
   return c.json(await removeHandle(db, userId));
+});
+
+// ADR 0287: the personal account asks for a move code, the work account on the same phone claims it.
+app.post("/v1/me/handle/move", async (c) => {
+  const userId = await ownerOf(c);
+  limits.setHandle.check(userId);
+  return c.json(await startHandleMove(db, userId));
+});
+
+app.post("/v1/me/handle/move/claim", async (c) => {
+  const userId = await ownerOf(c);
+  limits.setHandle.check(userId);
+  return c.json(await claimHandleMove(db, userId, (await parse(c, HandleMoveClaimBody)).code));
 });
 
 app.get("/v1/me/business", async (c) => {
@@ -1492,7 +1814,7 @@ app.delete("/v1/me/business", async (c) => {
 app.post("/v1/me/business/ecnpj", async (c) => {
   const userId = await ownerOf(c);
   limits.businessProof.check(userId);
-  return c.json(await proveWithEcnpj(db, userId, (await parse(c, EcnpjBody)).signature, icpBrasilRoots));
+  return c.json(await proveControl(db, userId, (await parse(c, EcnpjBody)).signature, ecnpj));
 });
 
 app.post("/v1/me/business/domains", async (c) => {
@@ -1526,11 +1848,12 @@ app.put("/v1/verifications/govbr/:id/document", async (c) => {
     db,
     {
       roots: govbrRoots,
-      cpfSecret: config.BIPE_CPF_HMAC_SECRET,
+      dedupeSecret: config.BIPE_CPF_HMAC_SECRET,
       badgeOf: async (id) => {
         const r = await badges.forUser(id);
         return r.status === 200 ? r.envelope : null;
       },
+      masterKeyOf: (id) => badges.currentMasterKey(id),
     },
     userId,
     c.req.param("id"),
@@ -1635,6 +1958,11 @@ staffGet("/v1/admin/waitlist", () => waitlistReport(db));
 staffGet("/v1/admin/business", () => businessReport(db));
 staffGet("/v1/admin/retention", () => staffReports.retention());
 staffGet("/v1/admin/accounts", () => accountCount(db));
+staffGet("/v1/admin/capacity", (c) => {
+  const days = z.coerce.number().int().min(7).max(731).default(90).safeParse(c.req.query("days"));
+  if (!days.success) throw new ApiError("bad_request");
+  return capacityReport(db, days.data);
+});
 // bipe#531: share of active iOS accounts with a way back that survives the App Store transfer.
 staffGet("/v1/admin/transfer-readiness", (c) => {
   const days = z.coerce.number().int().min(1).max(90).default(30).safeParse(c.req.query("days"));
@@ -1667,7 +1995,7 @@ staffGet("/v1/admin/reports", (c) => {
 });
 
 // Business tools: Catálogo, Agenda, Fila virtual, Orçamento, Pedidos (ADRs 0099 to 0107).
-app.route("/", businessRoutes({ db, auth, apiUrl: config.PUBLIC_API_URL, siteUrl: config.PUBLIC_SITE_URL, webOrigin: config.WEB_CLIENT_ORIGIN, clientIp, stepEvents: growth, pushes: businessPushes(db, devicePush), people: { mas, attest: (attestation) => checkAttestation(accounts, attestation) } }));
+app.route("/", businessRoutes({ db, auth, apiUrl: config.PUBLIC_API_URL, siteUrl: config.PUBLIC_SITE_URL, webOrigin: config.WEB_CLIENT_ORIGIN, clientIp, stepEvents: growth, pushes: businessPushes(db, devicePush), people: { mas, attest: (attestation) => checkAttestation(accounts, attestation), serverName: config.SERVER_NAME, synapse: synapseAdmin, sealer: new RecoverySealer(phoneKeys.current, phoneKeys.previous) } }));
 setInterval(() => void refreshBusyImports(db).catch((e: Error) => console.error(`busy imports: ${e.name}`)), 15 * 60_000).unref();
 setInterval(() => void runBusinessPushes(db, devicePush).catch((e: Error) => console.error(`business pushes: ${e.name}`)), 60_000).unref();
 

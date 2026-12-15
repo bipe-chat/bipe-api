@@ -29,6 +29,16 @@
 //   node dist/cli.js business verify <user_id>         (staff path, ADR 0042; registry must show the CNPJ active)
 //   node dist/cli.js business revoke <user_id>
 //   node dist/cli.js handle set <user_id> <handle>    (staff: skips the 30-day cooldown; still validates, holds the old handle, refuses a taken one)
+//   node dist/cli.js handle move <@from:server|handle> <@to:server>   (ADR 0287: moves the handle and its public feed to an account with no handle; no hold, no cooldown)
+//   node dist/cli.js feed create <handle> <room_id>   (ADR 0280: links the handle's public feed to a group; test only while the Public Canal gate is closed)
+//   node dist/cli.js feed list                         (handle, room, status, on or off, live posts)
+//   node dist/cli.js feed off <handle> | feed on <handle>
+//   node dist/cli.js feed test-post <handle> <text>    (test feeds only: a post as the handle owner, before the apps send posts, bipe#1260)
+//   node dist/cli.js feed remove-post <id> [reason]    (takedown: the post leaves the page at once; logged for the transparency report)
+//   node dist/cli.js feed restore-post <id> [reason]   (bipe#1180: a granted appeal puts a post that staff removed back)
+//   node dist/cli.js feed reports [--all]              (bipe#1180: open reports, or all; no reporter is ever stored)
+//   node dist/cli.js feed decide <report> remove|keep <reason>   (closes every open report on that post, logged)
+//   node dist/cli.js feed log [--days 90]              (staff actions on feeds, newest first: the transparency report source)
 //   node dist/cli.js experiment report <experiment>  (for example headline-77: visitors, clicks, sign-ups per arm)
 //   node dist/cli.js banner set <file.json>          (ADR 0117: the remote critical banner; text through the humanizer first)
 //   node dist/cli.js banner show
@@ -49,6 +59,8 @@
 //   node dist/cli.js assistant list
 //   node dist/cli.js reach show <user_id|@handle> [--days 30]   (bipe#845: first contacts sent, accepted, declined, ignored, blocked, reported per day)
 //   node dist/cli.js deletion status                 (ADR 0140: requests per state, and the ids, steps and errors of failing ones; no user IDs)
+//   node dist/cli.js deletion replay --since <ISO time of the dump>   (bipe#1355, after a restore and before users come back: queues the
+//                                                    logged deletions again and waits until the running API's job finishes them)
 import { parseArgs } from "node:util";
 import { migrate, openDb } from "./db.js";
 import { createInvite, grantInvites, inviterReport, revokeAllOf } from "./invites.js";
@@ -58,7 +70,7 @@ import { linkPhone, loadPhoneKeys, PhoneHasher, unlinkPhone } from "./phones.js"
 import { experimentReport } from "./experiments.js";
 import { Growth, growthReport } from "./growth.js";
 import { ApiError } from "./errors.js";
-import { existingAccount, setHandle } from "./handles.js";
+import { existingAccount, setHandle, staffMoveHandle } from "./handles.js";
 import { accountCount } from "./staff-reports.js";
 import { createClaim, revokeByStaff, runScan, verifyByStaff } from "./business.js";
 import { downloadRelease, newestMonth } from "./cnpj-registry.js";
@@ -78,8 +90,11 @@ import { newSecret } from "./secrets.js";
 import { loadConfig } from "./config.js";
 import { Mas } from "./mas.js";
 import { Theft } from "./theft.js";
-import { deletionStatus } from "./deletion.js";
+import { deletionStatus, replayProgress, requeueLogged } from "./deletion.js";
+import { readDeletionLog } from "./deletion-log.js";
 import { Reach } from "./reach.js";
+import { staffActionLog, staffDecideReport, staffListReports } from "./feed-reports.js";
+import { staffCreateFeed, staffListFeeds, staffRemovePost, staffRestorePost, staffSetFeedEnabled, staffTestPost } from "./feeds.js";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL is not set");
@@ -88,13 +103,13 @@ await migrate(db);
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
-  options: { now: { type: "boolean" }, uses: { type: "string", default: "1" }, days: { type: "string", default: "14" }, count: { type: "string" }, note: { type: "string" }, force: { type: "boolean", default: false }, all: { type: "boolean", default: false }, limit: { type: "string", default: "50" }, since: { type: "string", default: "2026-01-01" }, "password-stdin": { type: "boolean", default: false } },
+  options: { now: { type: "boolean" }, uses: { type: "string", default: "1" }, days: { type: "string" }, count: { type: "string" }, note: { type: "string" }, force: { type: "boolean", default: false }, all: { type: "boolean", default: false }, limit: { type: "string", default: "50" }, since: { type: "string", default: "2026-01-01" }, "password-stdin": { type: "boolean", default: false } },
 });
 const [group, command, arg, arg2] = positionals;
 
 try {
   if (group === "invite" && command === "create") {
-    const uses = Number(values.uses), days = Number(values.days);
+    const uses = Number(values.uses), days = Number(values.days ?? "14");
     if (!(Number.isInteger(uses) && uses > 0 && Number.isInteger(days) && days > 0)) throw new Error("--uses and --days must be positive integers");
     // The code is printed once and stored only as a hash.
     console.log((await createInvite(db, uses, days, values.note)).code);
@@ -105,13 +120,13 @@ try {
     await setSharedPassword(db, password);
     console.log(values["password-stdin"] ? "password set; every session ended" : password);
   } else if (group === "proposta" && command === "visits") {
-    const days = process.argv.includes("--days") ? Number(values.days) : 30;
+    const days = Number(values.days ?? "30");
     if (!(Number.isInteger(days) && days > 0 && days <= 365)) throw new Error("--days must be 1 to 365");
     const report = await propostaReport(db, days);
     console.table(report.visitors.map((r) => ({ id: r.id, email: r.email, last_seen: r.last_seen_at, page_views: r.page_views, max_slide: r.max_slide })));
     console.table(report.visits.map((v) => ({ at: v.at.slice(0, 16), visitor: v.visitor_id, kind: v.kind, path: v.path, slide: v.slide, referrer: v.referrer, utm: Object.values(v.utm).join(" ") || null, place: [v.city, v.region, v.country].filter(Boolean).join(", ") || null })));
   } else if (group === "proposta" && command === "sessions") {
-    const days = process.argv.includes("--days") ? Number(values.days) : 30;
+    const days = Number(values.days ?? "30");
     if (!(Number.isInteger(days) && days > 0 && days <= 365)) throw new Error("--days must be 1 to 365");
     for (const s of await sittings(db, days)) {
       console.log(`\n${s.startedAt.toISOString().slice(0, 16)}  ${s.email}  ${clock(s.ms)}  ${s.place ?? "-"}  ${s.referrer ?? "-"}  ${Object.values(s.utm).join(" ")}`);
@@ -153,7 +168,7 @@ try {
     console.log(`deleted ${rowCount} rows`);
   } else if (group === "waitlist" && command === "release" && arg) {
     const platform = WaitlistBody.shape.platform.parse(arg);
-    const count = Number(values.count), days = Number(values.days);
+    const count = Number(values.count), days = Number(values.days ?? "14");
     if (!(Number.isInteger(count) && count > 0 && Number.isInteger(days) && days > 0)) throw new Error("--count and --days must be positive integers");
     const mail = loadMailConfig();
     const r = await releaseWaitlist(db, new Mailer(mail), mail.PUBLIC_SITE_URL, platform, count, days);
@@ -171,7 +186,7 @@ try {
     console.log(`news item ${item.id} queued (${item.importance}); the server sends it within a few minutes`);
   } else if (group === "news" && command === "list") {
     const report = await newsList(db);
-    console.log(`rooms ${report.rooms}, opted out ${report.opted_out}`);
+    console.log(`rooms ${report.rooms} (pt ${report.rooms_pt}, en ${report.rooms_en}), opted out ${report.opted_out}`);
     for (const i of report.items) console.log(`${i.id}  ${i.importance}  queued ${i.created_at.toISOString().slice(0, 16)}  ${i.done_at ? "done" : "sending"}  sent ${i.sent}  failed ${i.failed}`);
   } else if (group === "news" && command === "backfill") {
     await requestNewsBackfill(db);
@@ -229,11 +244,52 @@ try {
     await runScan(db, { RECEITA_DIR: process.env.RECEITA_DIR ?? "/data/receita" } as Config, values.all ? "all" : "pending");
   } else if (group === "business" && command === "list") {
     const { rows } = await db.query(
-      `SELECT c.user_id, c.cnpj, c.status, c.reason, c.method, c.verified_at, r.legal_name, r.release_month,
+      `SELECT c.user_id, c.scheme, c.org_id, c.status, c.reason, c.method, c.verified_at, r.legal_name, r.release_month,
               (SELECT count(*) FROM business_domains d WHERE d.user_id = c.user_id AND d.verified_at IS NOT NULL) AS domains
-         FROM business_claims c LEFT JOIN cnpj_registry r ON r.cnpj = c.cnpj ORDER BY c.created_at`,
+         FROM business_claims c LEFT JOIN cnpj_registry r ON c.scheme = 'br.cnpj' AND r.cnpj = c.org_id ORDER BY c.created_at`,
     );
     console.table(rows);
+  } else if (group === "feed" && command === "create" && arg && arg2) {
+    console.log(`feed of @${await staffCreateFeed(db, arg, arg2)} linked (test)`);
+  } else if (group === "feed" && command === "list") {
+    console.table(await staffListFeeds(db));
+  } else if (group === "feed" && (command === "off" || command === "on") && arg) {
+    console.log((await staffSetFeedEnabled(db, arg, command === "on", positionals.slice(3).join(" ") || undefined)) ? `feed ${command}` : "no feed for that handle");
+  } else if (group === "feed" && command === "test-post" && arg && arg2) {
+    const site = process.env.PUBLIC_SITE_URL ?? "https://bipe.chat";
+    console.log((await staffTestPost(db, site, arg, positionals.slice(3).join(" "))).url);
+  } else if (group === "feed" && command === "remove-post" && arg) {
+    console.log((await staffRemovePost(db, arg, positionals.slice(3).join(" ") || undefined)) ? "removed" : "no live post with that id");
+  } else if (group === "feed" && command === "restore-post" && arg) {
+    console.log((await staffRestorePost(db, arg, positionals.slice(3).join(" ") || undefined)) ? "restored" : "no post that staff removed with that id");
+  } else if (group === "feed" && command === "reports") {
+    console.table(await staffListReports(db, arg === "--all"));
+  } else if (group === "feed" && command === "decide" && arg && (arg2 === "remove" || arg2 === "keep")) {
+    const note = positionals.slice(4).join(" ");
+    if (!note) {
+      console.error("refused: give the reason for the decision, for the transparency report");
+      process.exitCode = 1;
+    } else {
+      console.log((await staffDecideReport(db, arg, arg2, note)) ? `report ${arg}: ${arg2}` : "no open report with that id");
+    }
+  } else if (group === "feed" && command === "log") {
+    console.table(await staffActionLog(db, Number(values.days ?? 90)));
+  } else if (group === "handle" && command === "move" && arg && arg2?.startsWith("@")) {
+    const from = arg.startsWith("@") && arg.includes(":")
+      ? arg
+      : (await db.query<{ user_id: string }>("SELECT user_id FROM handles WHERE handle = $1", [arg.replace(/^@/, "")])).rows[0]?.user_id;
+    if (!from) {
+      console.error("refused: no account has that handle");
+      process.exitCode = 1;
+    } else {
+      try {
+        console.log(`@${await staffMoveHandle(db, from, arg2)} moved from ${from} to ${arg2} (staff)`);
+      } catch (e) {
+        if (!(e instanceof ApiError)) throw e;
+        console.error(`refused: ${e.id}${e.reason ? ` (${e.reason})` : ""}`);
+        process.exitCode = 1;
+      }
+    }
   } else if (group === "handle" && command === "set" && arg?.startsWith("@") && arg2) {
     try {
       const result = await setHandle(db, arg, arg2, { staff: true });
@@ -286,26 +342,51 @@ try {
     console.table(report.funnel);
     console.log("Retention by sign-up week: active on day N / sign-ups whose day N is over");
     console.table(report.retention);
+    console.log("Conversation with another person by day 30, by sign-up week: of the sign-ups whose day 30 is over");
+    console.table(report.conversations);
     console.log("All events: users and count");
     console.table(report.totals);
     console.log("Days from sign-up to the fifth contact (a person who shares a DM), by sign-up week; invites accepted per member");
     console.table(report.contacts);
   } else if (group === "reach" && command === "show" && arg?.startsWith("@")) {
     // --days defaults to 14 for invites; this report's window is 30 days unless --days is given.
-    const days = process.argv.includes("--days") ? Number(values.days) : 30;
+    const days = Number(values.days ?? "30");
     if (!(Number.isInteger(days) && days >= 1 && days <= 90)) throw new Error("--days must be 1 to 90");
     const config = loadConfig();
     const userId = await existingAccount(db, new Mas(config), config.SERVER_NAME, arg);
     const reach = new Reach(db, { serverName: config.SERVER_NAME });
     console.log(`First contacts by ${userId}, per day in Brazil. Ignored settles when a first contact is ${reachRules.recipientDays} days old.`);
     console.table(await reach.daily(userId, days));
+  } else if (group === "deletion" && command === "replay") {
+    // --since has a default for other commands, so the replay asks for it on the command line.
+    if (!process.argv.includes("--since")) throw new Error("deletion replay needs --since <ISO time of the restored dump>");
+    const since = new Date(values.since!);
+    if (Number.isNaN(since.getTime())) throw new Error("--since must be an ISO time, for example 2026-11-10T03:17:00Z");
+    const log = await readDeletionLog(process.env.DELETION_LOG_DIR ?? "/data/deletion-log");
+    if (log.unreadable > 0) console.error(`WARNING: ${log.unreadable} unreadable lines in the deletion log: check the file by hand`);
+    const ids = await requeueLogged(db, log.entries, since);
+    console.log(`queued ${ids.length} deletions again; the API's deletion job runs them`);
+    // Waits up to 30 minutes. The API must run (its job does the steps) with users kept out.
+    for (let i = 0; ids.length > 0; i++) {
+      const p = await replayProgress(db, ids);
+      if (p.open === 0) {
+        console.log("replay done: every logged deletion is done again");
+        break;
+      }
+      if (i >= 180) {
+        console.table(p.failing);
+        throw new Error(`${p.open} replayed deletions are not done after 30 minutes: see deletion status`);
+      }
+      if (i % 6 === 0) console.log(`${p.open} not done yet${p.failing.length > 0 ? `, ${p.failing.length} failing` : ""}`);
+      await new Promise((r) => setTimeout(r, 10_000));
+    }
   } else if (group === "deletion" && command === "status") {
     const status = await deletionStatus(db);
     console.table(status.counts);
     if (status.failing.length > 0) console.table(status.failing);
   } else if (group === "transfer" && command === "report") {
     // --days defaults to 14 for invites; this report's window is 30 days unless --days is given.
-    const days = process.argv.includes("--days") ? Number(values.days) : 30;
+    const days = Number(values.days ?? "30");
     if (!(Number.isInteger(days) && days >= 1 && days <= 90)) throw new Error("--days must be 1 to 90");
     const synapseUrl = process.env.SYNAPSE_DATABASE_URL?.trim();
     if (!synapseUrl) throw new Error("SYNAPSE_DATABASE_URL is not set");
@@ -342,7 +423,7 @@ try {
     await unlinkPhone(db, arg);
     console.log(`unlinked ${arg}`);
   } else {
-    console.error("usage: invite create --uses N --days N [--note TEXT] | invite list | invite revoke ID | invite grant @user N | invite revoke-user @user | invite top [--limit N] | waitlist count | waitlist export PLATFORM | waitlist clear PLATFORM | waitlist forget EMAIL | waitlist release PLATFORM --count N [--days N] | handle set @user HANDLE | experiment report ID | growth report [--since YYYY-MM-DD] | account count | account number @user | transfer report [--days N] | reach show @user [--days N] | deletion status | registry fetch [YYYY-MM] | registry scan [--all] | business list | business claim @user CNPJ | business verify @user | business revoke @user | theft status @user | theft clear @user | assistant add @bot @operator brasil|fora|desconhecido | assistant end @bot | assistant list");
+    console.error("usage: invite create --uses N --days N [--note TEXT] | invite list | invite revoke ID | invite grant @user N | invite revoke-user @user | invite top [--limit N] | waitlist count | waitlist export PLATFORM | waitlist clear PLATFORM | waitlist forget EMAIL | waitlist release PLATFORM --count N [--days N] | handle set @user HANDLE | handle move HANDLE|@from @to | feed create HANDLE !room:server | feed list | feed off|on HANDLE [REASON] | feed test-post HANDLE TEXT | feed remove-post ID [REASON] | feed restore-post ID [REASON] | feed reports [--all] | feed decide REPORT remove|keep REASON | feed log [--days N] | experiment report ID | growth report [--since YYYY-MM-DD] | account count | account number @user | transfer report [--days N] | reach show @user [--days N] | deletion status | deletion replay --since ISO | registry fetch [YYYY-MM] | registry scan [--all] | business list | business claim @user CNPJ | business verify @user | business revoke @user | theft status @user | theft clear @user | assistant add @bot @operator brasil|fora|desconhecido | assistant end @bot | assistant list");
     process.exitCode = 2;
   }
 } finally {

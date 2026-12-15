@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { notify, verifyPin, type AccountDeps } from "./accounts.js";
 import { forgetBugReports } from "./bug-reports.js";
+import { appendDeletionLog, type LoggedDeletion } from "./deletion-log.js";
 import type { Db } from "./db.js";
 import { ApiError } from "./errors.js";
 import { removeHandle } from "./handles.js";
@@ -24,6 +25,8 @@ export interface DeletionDeps extends AccountDeps {
   bugReportsDir: string;
   /** Accounts that never get a room handed over (the support and news bots). */
   serviceUsers?: string[];
+  /** The deletion log outside the database (bipe#1355, deletion-log.ts). Unset: no log line. */
+  deletionLogDir?: string;
 }
 
 type Ready = DeletionDeps & { synapse: SynapseAdminApi };
@@ -162,6 +165,10 @@ async function runOne(deps: Ready, row: DeletionRow): Promise<boolean> {
       await deps.db.query("UPDATE account_deletions SET step = $2, last_error = NULL WHERE id = $1", [row.id, step]);
       row.step = step;
     }
+    // The log line goes before the row is done: a failed write keeps the request open, and the job tries again.
+    if (deps.deletionLogDir) {
+      await appendDeletionLog(deps.deletionLogDir, { user_id: row.user_id, done_at: new Date().toISOString(), redact: row.redact_messages });
+    }
     await deps.db.query(
       `UPDATE account_deletions SET state = 'done', done_at = now(), device_id = NULL, redact_id = NULL, next_try_at = NULL,
          last_error = NULL WHERE id = $1`,
@@ -299,11 +306,16 @@ async function deleteRows(deps: DeletionDeps, userId: string): Promise<void> {
     await q("DELETE FROM agenda_settings WHERE business_id = $1");
     await q("DELETE FROM queues WHERE business_id = $1");
     await q("DELETE FROM queue_settings WHERE business_id = $1");
+    // quote_versions go with their quote (ON DELETE CASCADE).
     await q("DELETE FROM quotes WHERE business_id = $1 OR customer_id = $1");
     await q("DELETE FROM quote_requests WHERE business_id = $1 OR customer_id = $1");
     await q("DELETE FROM orders WHERE business_id = $1");
     await q("DELETE FROM order_settings WHERE business_id = $1");
     await q("DELETE FROM catalog_items WHERE business_id = $1");
+    await q("DELETE FROM business_tool_states WHERE business_id = $1");
+    await q("DELETE FROM business_work_settings WHERE business_id = $1");
+    await q("DELETE FROM business_suggestion_dismissals WHERE business_id = $1");
+    await q("DELETE FROM shop_tokens WHERE business_id = $1");
     // The user as a customer of other businesses: they keep the record without the account (product/data.json).
     await q(
       `UPDATE bookings SET customer_id = NULL, customer_name = $2, updated_at = now(),
@@ -339,6 +351,10 @@ async function deleteRows(deps: DeletionDeps, userId: string): Promise<void> {
     await q("DELETE FROM business_seat_devices WHERE business_id = $1");
     await q("DELETE FROM business_seats WHERE business_id = $1");
     await q("DELETE FROM business_seat_events WHERE business_id = $1");
+    // Who has each customer chat (ADR 0284).
+    await q("DELETE FROM business_chats WHERE business_id = $1");
+    // Interno (ADR 0284): retireMembers() deactivates the member identities on its next run.
+    await q("UPDATE business_members SET retire = true WHERE business_id = $1");
     await q("UPDATE theft_marks SET root_id = NULL WHERE root_id IN (SELECT id FROM theft_marks WHERE user_id = $1)");
     await q("DELETE FROM theft_marks WHERE user_id = $1");
     // ADR 0164: the voice uploads stay registered without their owner, so the purge still deletes the files.
@@ -356,6 +372,10 @@ async function deleteRows(deps: DeletionDeps, userId: string): Promise<void> {
     await q("UPDATE group_links SET created_by = NULL, revoked_at = COALESCE(revoked_at, now()) WHERE created_by = $1");
     await q("DELETE FROM group_link_joins WHERE user_id = $1");
     await q("DELETE FROM phone_moves WHERE from_user = $1 OR to_user = $1");
+    await q("DELETE FROM handle_moves WHERE from_user = $1");
+    // bipe#1180: reports on the owner's posts go with the posts; the action log keeps its lines without the owner.
+    await q("DELETE FROM public_feed_reports WHERE post_id IN (SELECT id FROM public_feed_posts WHERE user_id = $1)");
+    await q("UPDATE public_feed_actions SET owner_id = NULL, handle = NULL WHERE owner_id = $1");
     for (const table of [
       "signups",
       "account_secrets",
@@ -382,13 +402,19 @@ async function deleteRows(deps: DeletionDeps, userId: string): Promise<void> {
       "link_flows",
       "work_hours",
       "notification_prefs",
+      "user_languages",
+      "device_keys",
       "profile_changes",
       "profile_snapshots",
       "kept_media",
       "reach_daily",
+      "public_feed_posts",
+      "public_feeds",
     ]) {
       await q(`DELETE FROM ${table} WHERE user_id = $1`);
     }
+    // ADR 0280: a post the user wrote in another handle's feed stays there, without the author.
+    await q("UPDATE public_feed_posts SET author_id = NULL WHERE author_id = $1");
     await q("DELETE FROM business_stops WHERE customer_id = $1 OR business_id = $1");
     await q("DELETE FROM busy_imports WHERE business_id = $1");
     await q("DELETE FROM agenda_feeds WHERE business_id = $1");
@@ -397,7 +423,7 @@ async function deleteRows(deps: DeletionDeps, userId: string): Promise<void> {
     await q(
       "UPDATE business_claims SET status = 'revoked', reason = 'account_deleted', challenge = '', ended_at = COALESCE(ended_at, now()) WHERE user_id = $1",
     );
-    await q("UPDATE person_verifications SET verified_name = '', device_key = '' WHERE user_id = $1");
+    await q("UPDATE person_verifications SET verified_name = '', master_key = '' WHERE user_id = $1");
     await client.query("COMMIT");
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
@@ -421,6 +447,7 @@ export async function pruneDeletions(db: Db): Promise<number> {
     const users = rows.map((r) => r.user_id);
     if (users.length > 0) {
       await client.query("DELETE FROM person_verifications WHERE user_id = ANY($1)", [users]);
+      await client.query("DELETE FROM person_identities WHERE user_id = ANY($1)", [users]);
       await client.query("DELETE FROM business_claims WHERE user_id = ANY($1) AND reason = 'account_deleted'", [users]);
     }
     await client.query("COMMIT");
@@ -443,3 +470,47 @@ export async function deletionStatus(db: Db) {
 }
 
 export const DELETION_TICK_MS = 60_000;
+
+/**
+ * Restore replay (bipe#1355, CLI `deletion replay --since <dump time>`): queues again each logged deletion that finished
+ * after the dump, so the job runs every step again on the restored data. A request still open in the dump is made due
+ * now. A request already done in the dump is left alone. Returns the request ids to wait for.
+ */
+export async function requeueLogged(db: Db, entries: LoggedDeletion[], since: Date): Promise<string[]> {
+  const latest = new Map<string, LoggedDeletion>();
+  for (const e of entries) {
+    if (Date.parse(e.done_at) <= since.getTime()) continue;
+    const seen = latest.get(e.user_id);
+    latest.set(e.user_id, { ...e, redact: e.redact || (seen?.redact ?? false) });
+  }
+  const ids: string[] = [];
+  for (const e of latest.values()) {
+    const open = await db.query<{ id: string }>(
+      `UPDATE account_deletions SET due_at = least(due_at, now()), next_try_at = NULL, redact_messages = redact_messages OR $2
+       WHERE user_id = $1 AND state IN ('waiting', 'running') RETURNING id`,
+      [e.user_id, e.redact],
+    );
+    if (open.rows[0]) {
+      ids.push(open.rows[0].id);
+      continue;
+    }
+    const done = await db.query("SELECT 1 FROM account_deletions WHERE user_id = $1 AND state = 'done'", [e.user_id]);
+    if (done.rows.length > 0) continue;
+    const id = newId();
+    await db.query(
+      "INSERT INTO account_deletions (id, user_id, device_id, redact_messages, state, due_at) VALUES ($1, $2, NULL, $3, 'waiting', now())",
+      [id, e.user_id, e.redact],
+    );
+    ids.push(id);
+  }
+  return ids;
+}
+
+/** How many of the replayed requests are not done yet, and the failing ones. No user IDs. */
+export async function replayProgress(db: Db, ids: string[]) {
+  const { rows } = await db.query<{ id: string; state: string; step: string | null; last_error: string | null }>(
+    "SELECT id, state, step, last_error FROM account_deletions WHERE id = ANY($1)",
+    [ids],
+  );
+  return { open: rows.filter((r) => r.state !== "done").length, failing: rows.filter((r) => r.state !== "done" && r.last_error) };
+}

@@ -65,6 +65,16 @@ export async function exportData(db: Db, growth: Growth, userId: string, now = n
     work_hours: await one(db, "SELECT enabled, time_zone, days, updated_at FROM work_hours WHERE user_id = $1", userId),
     // bipe-chat/bipe#967: the join push switches.
     notification_prefs: await one(db, "SELECT invite_joined, group_link_joined, booking_reminders, work_alerts, work_summary, updated_at FROM notification_prefs WHERE user_id = $1", userId),
+    // ADR 0298: the language of the text the server sends this account.
+    language: await one(db, "SELECT lang, updated_at FROM user_languages WHERE user_id = $1", userId),
+    // ADR 0283: the devices that registered a hardware key, and how often each asked for a one-time password.
+    device_keys: await all(db, "SELECT device_id, created_at, last_used_at, uses FROM device_keys WHERE user_id = $1 ORDER BY created_at", userId),
+    // ADR 0280: the public feed of the caller's handle and its posts, and the posts the caller wrote in other feeds.
+    public_feed: await one(db, "SELECT room_id, status, enabled, created_at, updated_at FROM public_feeds WHERE user_id = $1", userId),
+    public_feed_posts: await all(db, "SELECT id, body, created_at, removed_at FROM public_feed_posts WHERE user_id = $1 OR author_id = $1 ORDER BY created_at", userId),
+    // bipe#1180: reports on the caller's posts (never who reported) and staff actions on the caller's feed.
+    public_feed_reports: await all(db, "SELECT r.post_id, r.reason, r.state, r.created_at, r.decided_at FROM public_feed_reports r WHERE r.post_id IN (SELECT id FROM public_feed_posts WHERE user_id = $1) ORDER BY r.created_at", userId),
+    public_feed_actions: await all(db, "SELECT action, post_id, note, at FROM public_feed_actions WHERE owner_id = $1 ORDER BY at", userId),
     // ADR 0237: the work accounts this person stopped.
     business_stops: await all(db, "SELECT business_id, stopped_at FROM business_stops WHERE customer_id = $1 ORDER BY stopped_at", userId),
     // ADR 0096: the provider and the dates only. The subject hash is keyed and stays out.
@@ -72,6 +82,8 @@ export async function exportData(db: Db, growth: Growth, userId: string, now = n
     link_events: await all(db, "SELECT provider, change, at FROM link_events WHERE user_id = $1 ORDER BY at", userId),
     handle: await one(db, "SELECT handle, set_at FROM handles WHERE user_id = $1", userId),
     handle_holds: await all(db, "SELECT hold_until FROM handle_holds WHERE user_id = $1 ORDER BY hold_until", userId),
+    // ADR 0287: an open move code. The code hash stays out.
+    handle_move: await one(db, "SELECT expires_at FROM handle_moves WHERE from_user = $1", userId),
     handle_changes: await all(
       db,
       "SELECT old_handle, new_handle, source, changed_at FROM handle_changes WHERE user_id = $1 ORDER BY changed_at",
@@ -107,13 +119,13 @@ export async function exportData(db: Db, growth: Growth, userId: string, now = n
     invite_connections: (await inviteConnections(db, userId)).user_ids,
     business: await one(
       db,
-      "SELECT cnpj, status, reason, method, created_at, verified_at, ended_at FROM business_claims WHERE user_id = $1",
+      "SELECT org_id AS cnpj, status, reason, method, created_at, verified_at, ended_at FROM business_claims WHERE user_id = $1",
       userId,
     ),
-    // The CPF hash stays out (a hash); the CPF, the signed PDF and the certificate are never stored.
-    person_verification: await one(
+    // The dedupe hash stays out (a hash); the CPF, the signed PDF and the certificate are never stored.
+    person_verifications: await all(
       db,
-      "SELECT level, verified_name, verified_at FROM person_verifications WHERE user_id = $1",
+      "SELECT level, verified_name, verified_at FROM person_verifications WHERE user_id = $1 ORDER BY verified_at",
       userId,
     ),
     govbr_challenges: await all(
@@ -198,6 +210,8 @@ export async function exportData(db: Db, growth: Growth, userId: string, now = n
     business_seats: await all(db, "SELECT name, role, status, created_at FROM business_seats WHERE business_id = $1 ORDER BY created_at", userId),
     business_seat_devices: await all(db, "SELECT device_id, kind, added_at FROM business_seat_devices WHERE business_id = $1 ORDER BY added_at", userId),
     business_seat_events: await all(db, "SELECT action, at FROM business_seat_events WHERE business_id = $1 ORDER BY at", userId),
+    business_members: await all(db, "SELECT user_id, created_at FROM business_members WHERE business_id = $1 ORDER BY created_at", userId),
+    business_chats: await all(db, "SELECT room_id, status, opened_at, updated_at FROM business_chats WHERE business_id = $1 ORDER BY opened_at", userId),
     brand_mark_events: await all(db, "SELECT mark_id, invite_id, action, at FROM brand_mark_events WHERE actor_user_id = $1 ORDER BY at", userId),
     // Voice audio expiry (ADR 0164): the caller's registered uploads and the audio the caller keeps.
     voice_media: await all(db, "SELECT media_id, transcript, uploaded_at, expires_at FROM voice_media WHERE user_id = $1 ORDER BY uploaded_at", userId),
@@ -205,6 +219,34 @@ export async function exportData(db: Db, growth: Growth, userId: string, now = n
     business_bookings: await all(
       db,
       `SELECT id, service_id, agenda_id, start_at, end_at, status, source, created_at FROM bookings WHERE business_id = $1 ORDER BY start_at`,
+      userId,
+    ),
+    // A company's own tool setup and records (bipe-chat/bipe#1404): Agenda, Fila, Pedidos and the lines of each quote
+    // version. Customer names and IDs on the company's records stay out: they are other people's data.
+    agenda_settings: await one(
+      db,
+      `SELECT published, tool_off, time_zone, min_notice_minutes, horizon_days, slot_step_minutes, cancel_window_minutes, confirm_mode,
+         max_open_bookings, reminder_minutes, created_at FROM agenda_settings WHERE business_id = $1`,
+      userId,
+    ),
+    agendas: await all(db, "SELECT id, name, photo, active, sort, availability, deleted_at FROM agendas WHERE business_id = $1 ORDER BY sort, id", userId),
+    agenda_overrides: await all(
+      db,
+      "SELECT id, agenda_id, date_from, date_to, closed, ranges FROM agenda_overrides WHERE business_id = $1 ORDER BY date_from, id",
+      userId,
+    ),
+    queue_settings: await one(db, "SELECT no_show_after_minutes FROM queue_settings WHERE business_id = $1", userId),
+    queues: await all(db, "SELECT id, day, time_zone, open FROM queues WHERE business_id = $1 ORDER BY day", userId),
+    business_queue_places: await all(
+      db,
+      "SELECT id, queue_id, service_id, source, status, joined_at, called_at, served_at FROM queue_places WHERE business_id = $1 ORDER BY joined_at",
+      userId,
+    ),
+    order_settings: await one(db, "SELECT time_zone, weekdays, cutoff FROM order_settings WHERE business_id = $1", userId),
+    quote_versions: await all(
+      db,
+      `SELECT quote_id, version, created_at, valid_until, lines, total_amount_cents, visit_service_id FROM quote_versions
+       WHERE quote_id IN (SELECT id FROM quotes WHERE customer_id = $1 OR business_id = $1) ORDER BY quote_id, version`,
       userId,
     ),
   };

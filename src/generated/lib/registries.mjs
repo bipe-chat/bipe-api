@@ -6,6 +6,7 @@ import { evaluateTrustFacts, validateTrustRegistry } from "./trust.mjs";
 import { validateAgendaTemplates } from "./agenda-templates.mjs";
 import { validateSettings } from "./gen-settings.mjs";
 import { validateOnboarding } from "./gen-onboarding.mjs";
+import { validateMessageReactions } from "./reactions.mjs";
 import { validateHaptics } from "./gen-haptics.mjs";
 
 export function loadRegistries(root) {
@@ -20,9 +21,11 @@ export function loadRegistries(root) {
     officialAccounts: read("registries/official-accounts.json"),
     profiles: read("registries/profiles.json"),
     inviteCodes: read("registries/invite-codes.json"),
+    groupLimits: read("registries/group-limits.json"),
     phones: read("registries/phone-numbers.json"),
     bipeServers: read("registries/bipe-servers.json"),
     regions: read("registries/regions.json"),
+    schemes: read("registries/schemes.json"),
     accounts: read("registries/accounts.json"),
     legal: read("registries/legal.json"),
     agendaTemplates: read("registries/agenda-templates.json"),
@@ -34,6 +37,9 @@ export function loadRegistries(root) {
     badgeKeys: read("registries/badge-keys.json"),
     clearedChats: read("registries/cleared-chats.json"),
     chatFavourites: read("registries/chat-favourites.json"),
+    requestRooms: read("registries/request-rooms.json"),
+    syncedSettings: read("registries/synced-settings.json"),
+    contextMenus: read("registries/context-menus.json"),
     imageDescriptions: read("registries/image-descriptions.json"),
     pixMarks: read("registries/pix-marks.json"),
     dataUse: read("registries/data-use.json"),
@@ -50,6 +56,7 @@ export function loadRegistries(root) {
     groupPowerLevels: read("registries/group-power-levels.json"),
     relationshipNames: read("registries/relationship-names.json"),
     messageFormatting: read("registries/message-formatting.json"),
+    messageReactions: read("registries/message-reactions.json"),
     photoMatch: read("registries/photo-match.json"),
     profileFacts: read("registries/profile-facts.json"),
     reach: read("registries/reach.json"),
@@ -58,6 +65,9 @@ export function loadRegistries(root) {
     govbr: read("registries/govbr.json"),
     mcpTools: read("registries/mcp-tools.json"),
     drafts: read("registries/drafts.json"),
+    deviceKinds: read("registries/device-kinds.json"),
+    appleModels: read("registries/apple-models.json"),
+    workNotes: read("registries/work-notes.json"),
     assistants: read("registries/assistants.json"),
     ageSignals: read("registries/age-signals.json"),
     reportCategories: read("registries/report-categories.json"),
@@ -271,6 +281,212 @@ export function draftFromEvent(event, ctx, reg) {
   return { show: true, draft: { roomId: f.room_id, body: c.body, replyTo: f.reply_to ?? null, threadRoot: f.thread_root ?? null, client: f.client.trim() } };
 }
 
+// Notes room of a work account (bipe ADR 0284, bipe-chat/bipe#1291; registries/work-notes.json).
+export function validateWorkNotes(w) {
+  if (w.version !== 1) fail("work-notes: version must be 1");
+  if (w.roomType !== "chat.bipe.work_notes" || w.accountDataType !== "chat.bipe.work_notes_room" || w.noteField !== "chat.bipe.work_note" || w.replyByField !== "chat.bipe.reply_by") fail("work-notes: unsupported ADR 0284 names");
+  if (typeof w.replyByBody !== "string" || !w.replyByBody.trim() || w.replyByBody.length > 64) fail("work-notes: replyByBody must be 1 to 64 characters");
+  if (!Number.isInteger(w.bodyMaxLength) || w.bodyMaxLength < 500 || w.bodyMaxLength > 65536) fail("work-notes: bodyMaxLength must be an integer from 500 to 65536");
+}
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Whether the apps show a notes room event as a note on a customer chat, and why not (bipe ADR 0284 point 18).
+ * event: { sender, type, redacted?, content }, an event of the notes room. ctx: { ownUserId, joinedRoomIds, seatIds }.
+ * Returns { show: true, note: { roomId, body, seatId } } or { show: false, reason }. seatId is null when the note names no
+ * seat of the account (a seat that left, or none): the note still shows, with no author.
+ */
+export function workNoteFromEvent(event, ctx, reg) {
+  const w = reg.workNotes;
+  const no = (reason) => ({ show: false, reason });
+  if (!event || event.type !== "m.room.message") return no("type");
+  if (event.redacted) return no("redacted");
+  if (event.sender !== ctx.ownUserId) return no("sender");
+  const c = event.content;
+  if (!isObject(c) || c.msgtype !== "m.text") return no("content");
+  const f = c[w.noteField];
+  if (!isObject(f)) return no("field");
+  if (typeof f.room_id !== "string" || !f.room_id.startsWith("!")) return no("room_id");
+  if (!ctx.joinedRoomIds.includes(f.room_id)) return no("not_joined");
+  if (typeof c.body !== "string" || !c.body.trim()) return no("body");
+  if (c.body.length > w.bodyMaxLength) return no("body_too_long");
+  const seatId = typeof f.seat_id === "string" && (ctx.seatIds ?? []).includes(f.seat_id) ? f.seat_id : null;
+  return { show: true, note: { roomId: f.room_id, body: c.body, seatId } };
+}
+
+/**
+ * Who sent a reply to a customer, from a reply-by event of the notes room (bipe ADR 0284 point 19).
+ * ctx: { ownUserId, seatIds }, seatIds from GET /v1/me/business/seats.
+ * Returns { show: true, replyBy: { roomId, eventId, seatId } } or { show: false, reason }.
+ */
+export function replyByFromEvent(event, ctx, reg) {
+  const no = (reason) => ({ show: false, reason });
+  if (!event || event.type !== "m.room.message") return no("type");
+  if (event.redacted) return no("redacted");
+  if (event.sender !== ctx.ownUserId) return no("sender");
+  const content = event.content;
+  if (!isObject(content) || content.msgtype !== "m.notice") return no("content");
+  const c = content[reg.workNotes.replyByField];
+  if (!isObject(c)) return no("field");
+  if (typeof c.room_id !== "string" || !c.room_id.startsWith("!")) return no("room_id");
+  if (typeof c.event_id !== "string" || !c.event_id.startsWith("$")) return no("event_id");
+  if (typeof c.seat_id !== "string" || !ctx.seatIds.includes(c.seat_id)) return no("seat_id");
+  return { show: true, replyBy: { roomId: c.room_id, eventId: c.event_id, seatId: c.seat_id } };
+}
+
+// Device kinds and device entries (bipe ADR 0291, bipe-chat/bipe#1479; registries/device-kinds.json).
+export const DEVICE_KIND_KEYS = ["phone", "computer-app", "browser", "assistant", "bridge", "unknown"];
+export function validateDeviceKinds(d, phosphor) {
+  if (d.version !== 1) fail("device-kinds: version must be 1");
+  if (d.field !== "chat.bipe.device_info" || d.msgtype !== "m.notice") fail("device-kinds: unsupported ADR 0291 names");
+  if (!Number.isInteger(d.fieldMaxLength) || d.fieldMaxLength < 16 || d.fieldMaxLength > 256) fail("device-kinds: fieldMaxLength must be an integer from 16 to 256");
+  if (typeof d.unknownWarning !== "boolean") fail("device-kinds: unknownWarning must be a boolean");
+  if (JSON.stringify(d.kinds.map((k) => k.key)) !== JSON.stringify(DEVICE_KIND_KEYS)) fail(`device-kinds: kinds must be exactly ${DEVICE_KIND_KEYS.join(", ")} in that order`);
+  for (const k of d.kinds) {
+    if (Object.keys(k).sort().join() !== "icon,key,label,leavesBrazil,section") fail(`device-kinds: ${k.key} has unknown or missing fields`);
+    if (phosphor && !phosphor.includes(k.icon)) fail(`device-kinds: ${k.key} icon "${k.icon}" is not in bipe-app tools/phosphor.json`);
+    if (!/^bipe_device_kind_[a-z_]+$/.test(k.label)) fail(`device-kinds: ${k.key} label`);
+    if (!["devices", "programs"].includes(k.section)) fail(`device-kinds: ${k.key} section`);
+    if (typeof k.leavesBrazil !== "boolean") fail(`device-kinds: ${k.key} leavesBrazil`);
+  }
+  const rule = (where, r, fields) => {
+    if (Object.keys(r).some((f) => !fields.includes(f))) fail(`device-kinds: ${where} has unknown fields`);
+    try { new RegExp(r.pattern); } catch { fail(`device-kinds: ${where} pattern`); }
+  };
+  d.userAgents.forEach((r, i) => {
+    rule(`userAgents[${i}]`, r, ["pattern", "kind", "app", "model", "os"]);
+    if (!DEVICE_KIND_KEYS.includes(r.kind) || r.kind === "unknown") fail(`device-kinds: userAgents[${i}] kind`);
+  });
+  d.browsers.forEach((r, i) => rule(`browsers[${i}]`, r, ["pattern", "name"]));
+  d.systems.forEach((r, i) => rule(`systems[${i}]`, r, ["pattern", "name"]));
+}
+
+// iPhone model names (bipe ADR 0291, bipe-chat/bipe#1517; registries/apple-models.json).
+export function validateAppleModels(a, deviceKinds) {
+  if (a.version !== 1 || !isObject(a.models)) fail("apple-models: version must be 1 with a models object");
+  for (const [id, name] of Object.entries(a.models)) {
+    if (!/^iPhone[0-9]+,[0-9]+$/.test(id)) fail(`apple-models: ${id} is not an iPhone identifier`);
+    if (typeof name !== "string" || name.trim() !== name || !name || name.length > deviceKinds.fieldMaxLength) fail(`apple-models: ${id} name`);
+  }
+}
+
+/** The product name of an iPhone identifier, or the text as it is (bipe-chat/bipe#1517). null stays null. */
+export function appleModelName(model, reg) {
+  return typeof model === "string" && Object.hasOwn(reg.appleModels.models, model) ? reg.appleModels.models[model] : model;
+}
+
+const deviceText = (v, max) => (typeof v === "string" && v.trim() && v.trim().length <= max ? v.trim() : null);
+const fillGroups = (template, m) => template.replace(/\$([1-9])/g, (_, n) => m[Number(n)] ?? "").trim();
+
+/**
+ * What a user agent says about a device (ADR 0291): the phone that approves a new device writes an approval entry from it.
+ * Returns { kind, app, model, os } with null for what the user agent does not say, or null when no rule matches.
+ */
+export function userAgentInfo(userAgent, reg) {
+  const d = reg.deviceKinds;
+  if (typeof userAgent !== "string" || !userAgent) return null;
+  const first = (rules) => {
+    for (const r of rules) {
+      const m = userAgent.match(new RegExp(r.pattern));
+      if (m) return fillGroups(r.name, m) || null;
+    }
+    return null;
+  };
+  for (const r of d.userAgents) {
+    const m = userAgent.match(new RegExp(r.pattern));
+    if (!m) continue;
+    const pick = (t) => (t === undefined ? null : deviceText(fillGroups(t, m), d.fieldMaxLength));
+    if (r.kind === "browser") return { kind: "browser", app: deviceText(first(d.browsers), d.fieldMaxLength), model: null, os: deviceText(first(d.systems), d.fieldMaxLength) };
+    return { kind: r.kind, app: pick(r.app), model: pick(r.model), os: pick(r.os) };
+  }
+  return null;
+}
+
+/**
+ * Whether a drafts room event is a valid device entry (ADR 0291): an m.room.message with msgtype m.notice and the field
+ * chat.bipe.device_info. event: { type, sender, redacted?, origin_server_ts, content }. ctx: { ownUserId, senderVerified }:
+ * senderVerified is false when the SDK shows a shield on the event (an unverified or unknown sending device).
+ * A self entry is the writing device's own; an approval entry is written by the phone that approved the device. The
+ * SDK timeline does not give the sending device ID, so the rule cannot check which device wrote an entry.
+ * Returns { ok: true, entry: { deviceId, source, kind, model, os, app, linkedAt, linkedBy, attested, ts } } or { ok: false, reason }.
+ */
+export function deviceInfoFromEvent(event, ctx, reg) {
+  const d = reg.deviceKinds;
+  const no = (reason) => ({ ok: false, reason });
+  if (!event || event.type !== "m.room.message") return no("type");
+  if (event.redacted) return no("redacted");
+  if (event.sender !== ctx.ownUserId) return no("sender");
+  if (!ctx.senderVerified) return no("unverified");
+  if (!isObject(event.content) || event.content.msgtype !== d.msgtype) return no("content");
+  const c = event.content[d.field];
+  if (!isObject(c)) return no("field");
+  if (typeof c.device_id !== "string" || !c.device_id) return no("device_id");
+  if (c.source !== "self" && c.source !== "approval") return no("source");
+  if (!DEVICE_KIND_KEYS.includes(c.kind) || c.kind === "unknown") return no("kind");
+  const text = {};
+  for (const f of ["model", "os", "app", "linked_by"]) {
+    if (c[f] === undefined) { text[f] = null; continue; }
+    text[f] = deviceText(c[f], d.fieldMaxLength);
+    if (text[f] === null) return no(f);
+  }
+  if (c.linked_at !== undefined && (!Number.isInteger(c.linked_at) || c.linked_at < 0)) return no("linked_at");
+  if (c.attested !== undefined && typeof c.attested !== "boolean") return no("attested");
+  return {
+    ok: true,
+    entry: { deviceId: c.device_id, source: c.source, kind: c.kind, model: text.model, os: text.os, app: text.app, linkedAt: c.linked_at ?? null, linkedBy: text.linked_by, attested: c.attested ?? false, ts: Number.isInteger(event.origin_server_ts) ? event.origin_server_ts : 0 },
+  };
+}
+
+/**
+ * The rows of Aparelhos e assistentes (ADR 0291).
+ * input: { thisDeviceId, devices: [{ device_id, display_name?, last_seen_ts?, last_seen_ip? }] (GET /_matrix/client/v3/devices),
+ * entries: valid entries from deviceInfoFromEvent }. Entries of devices not in the list are ignored.
+ * Returns { rows, counts: { devices, programs, unknown } }. This device is first, then newest use first.
+ */
+export function deviceRows(input, reg) {
+  const d = reg.deviceKinds;
+  const best = new Map();
+  for (const e of input.entries) {
+    const cur = best.get(e.deviceId);
+    const rank = (x) => (x.source === "self" ? 1 : 0);
+    if (!cur || rank(e) > rank(cur) || (rank(e) === rank(cur) && e.ts > cur.ts)) best.set(e.deviceId, e);
+  }
+  const rows = input.devices.map((dev) => {
+    const e = best.get(dev.device_id) ?? null;
+    const kind = d.kinds.find((k) => k.key === (e ? e.kind : "unknown"));
+    const isThis = dev.device_id === input.thisDeviceId;
+    return {
+      deviceId: dev.device_id,
+      isThis,
+      kind: kind.key,
+      icon: kind.icon,
+      label: kind.label,
+      section: kind.section,
+      leavesBrazil: kind.leavesBrazil,
+      name: appleModelName(e?.model ?? null, reg) ?? e?.app ?? deviceText(dev.display_name, d.fieldMaxLength),
+      model: appleModelName(e?.model ?? null, reg),
+      os: e?.os ?? null,
+      app: e?.app ?? null,
+      lastSeen: dev.last_seen_ts ?? null,
+      ip: dev.last_seen_ip ?? null,
+      linkedAt: e?.linkedAt ?? null,
+      linkedBy: e?.linkedBy ?? null,
+      attested: e?.attested ?? false,
+      warning: !e && !isThis && d.unknownWarning,
+      canSignOut: !isThis,
+    };
+  });
+  rows.sort((a, b) => (a.isThis !== b.isThis ? (a.isThis ? -1 : 1) : (b.lastSeen ?? -1) - (a.lastSeen ?? -1) || (a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0)));
+  const counts = { devices: 0, programs: 0, unknown: 0 };
+  for (const r of rows) {
+    if (r.section === "programs") counts.programs++;
+    else counts.devices++;
+    if (r.kind === "unknown" && !r.isThis) counts.unknown++;
+  }
+  return { rows, counts };
+}
+
 // Report categories (bipe-chat/bipe#697, docs/report-envelope.md). The ids are the contract of the sealed report.
 export const REPORT_CATEGORY_IDS = ["csam", "child_safety", "ncii", "threat", "takeover", "scam", "impersonation", "illegal_hate", "spam", "other"];
 export function validateReportCategories(reg) {
@@ -438,6 +654,7 @@ export function validateRegions(reg) {
     if (ids.has(r.id)) throw new Error(`regions: duplicate ${r.id}`);
     ids.add(r.id);
     if (typeof r.name !== "string" || !r.name) throw new Error(`regions: ${r.id} needs a name`);
+    if (reg.strings && (!reg.strings.strings[`bipe_region_${r.id}`] || !reg.stringsEn.strings[`bipe_region_${r.id}`])) throw new Error(`regions: string bipe_region_${r.id} missing`);
     if (typeof r.coreApi !== "string" || !r.coreApi.startsWith("https://")) throw new Error(`regions: ${r.id} coreApi must be https`);
     if (!["e2ee", "none"].includes(r.floor)) throw new Error(`regions: ${r.id} floor must be e2ee or none`);
     if (!(Array.isArray(r.phoneProofCountryCodes) && r.phoneProofCountryCodes.length > 0 && r.phoneProofCountryCodes.every((c) => /^[1-9][0-9]{0,2}$/.test(c)))) throw new Error(`regions: ${r.id} phoneProofCountryCodes must be country codes`);
@@ -506,6 +723,7 @@ export function validateBusinessTools(reg) {
 function validate(reg, phosphor) {
   validateReportCategories(reg);
   validateMessageFormatting(reg.messageFormatting);
+  validateMessageReactions(reg.messageReactions);
   validateTrustRegistry(reg.trust);
   validateAgendaTemplates(reg);
   validateSettings(reg, phosphor);
@@ -518,6 +736,9 @@ function validate(reg, phosphor) {
   if (reg.clearedChats.eventType !== "chat.bipe.cleared_chats") fail("cleared-chats: eventType must be chat.bipe.cleared_chats");
   if (reg.chatFavourites.version !== 1 || reg.chatFavourites.orderEventType !== "chat.bipe.favourites_order") fail("chat-favourites: orderEventType must be chat.bipe.favourites_order");
   if (!Number.isSafeInteger(reg.chatFavourites.orderMax) || reg.chatFavourites.orderMax < 1) fail("chat-favourites: orderMax must be a positive integer");
+  if (reg.requestRooms.version !== 1 || reg.requestRooms.eventType !== "chat.bipe.request_rooms") fail("request-rooms: eventType must be chat.bipe.request_rooms");
+  if (!Number.isSafeInteger(reg.requestRooms.max) || reg.requestRooms.max < 1) fail("request-rooms: max must be a positive integer");
+  if (reg.syncedSettings.version !== 1 || reg.syncedSettings.eventType !== "chat.bipe.settings") fail("synced-settings: eventType must be chat.bipe.settings");
   validateHomeScore(reg.homeScore);
   const du = reg.dataUse;
   if (!Number.isInteger(du.budgetMegabytesPerDay) || du.budgetMegabytesPerDay < 1 || typeof du.dataSaverDefault !== "boolean") fail("data-use: budgetMegabytesPerDay must be a positive integer and dataSaverDefault a boolean");
@@ -531,7 +752,7 @@ function validate(reg, phosphor) {
   // gov.br verification (bipe-chat/bipe#544): only the gov.br app's own store pages, and the contract's file limits.
   const gb = reg.govbr;
   if (gb.version !== 1) fail("govbr: version must be 1");
-  if (gb.fileName !== "bipe-verificacao.pdf") fail("govbr: fileName must be the GovbrChallenge fileName bipe-verificacao.pdf");
+  if (gb.fileName !== "bipe_verificacao.pdf") fail("govbr: fileName must be the fallback bipe_verificacao.pdf (bipe-chat/bipe#998)");
   if (!Number.isInteger(gb.maxDocumentBytes) || gb.maxDocumentBytes <= 0 || gb.maxDocumentBytes > 5242880) fail("govbr: maxDocumentBytes must be an integer from 1 to 5242880 (contract maxLength)");
   if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(gb.androidPackage ?? "")) fail("govbr: androidPackage must be an Android package name");
   if (!/^https:\/\/apps\.apple\.com\/br\/app\/[a-z0-9-]+\/id\d+$/.test(gb.iosStoreUrl ?? "")) fail("govbr: iosStoreUrl must be an apps.apple.com/br app page");
@@ -568,6 +789,9 @@ function validate(reg, phosphor) {
   for (const loc of as.modelLocations) if (!reg.strings.strings[`bipe_assistant_model_${loc}`]) fail(`assistants: string bipe_assistant_model_${loc} missing`);
   validateMcpTools(reg.mcpTools);
   validateDrafts(reg.drafts);
+  validateWorkNotes(reg.workNotes);
+  validateDeviceKinds(reg.deviceKinds, phosphor);
+  validateAppleModels(reg.appleModels, reg.deviceKinds);
   const pxm = reg.pixMarks;
   if (pxm.eventType !== "chat.bipe.pix_mark" || pxm.relType !== "m.reference" || JSON.stringify(pxm.marks) !== '["sent","received","not_received"]' || pxm.txidMaxLength !== 25) fail("pix-marks: unsupported ADR 0046 schema");
   try { new RegExp(pxm.e2eIdPattern); } catch { fail("pix-marks: e2eIdPattern"); }
@@ -586,6 +810,7 @@ function validate(reg, phosphor) {
   if (!(Array.isArray(bs) && bs.length > 0 && bs.every((s) => typeof s === "string" && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(s)))) fail("bipe servers: servers must be lower-case host names");
   if (new Set(bs).size !== bs.length) fail("bipe servers: duplicate server");
   validateRegions(reg);
+  validateSchemes(reg);
   for (const [cat, names] of Object.entries(reg.reserved.categories)) {
     if (!/^[a-z]+$/.test(cat)) fail(`reserved category id "${cat}"`);
     // Entries must already be in normalised form so lookups are exact.
@@ -705,6 +930,7 @@ function validate(reg, phosphor) {
   for (const k of ["pinMaxWrongTries", "pinDateYearMin", "pinDateYearMax", "guardianApprovalsMax", "recoveryLinkMinutes", "emailVerifyLinkHours", "recoveryClaimDays", "maxPersonalAccounts", "workAccountMaxPeople", "workAccountSeatWindowMinutes", "webLinkCooldownSeconds", "deletionCooldownHours", "deletionVerificationKeepDays", "approvalNudgeAgainSeconds", "approvalNudgeMaxPerHour"]) {
     if (!(Number.isInteger(ac[k]) && ac[k] > 0)) fail(`accounts: ${k}`);
   }
+  if (typeof ac.memberLocalpartPrefix !== "string" || !/^[a-z][a-z0-9._=/-]*$/.test(ac.memberLocalpartPrefix) || /^[a-z2-7]+$/.test(ac.memberLocalpartPrefix)) fail("accounts: memberLocalpartPrefix must be lowercase localpart characters with one outside base32");
   const rr = ac.recoveryReminder;
   if (!(rr && Number.isInteger(rr.firstAfterDays) && rr.firstAfterDays >= 0)) fail("accounts: recoveryReminder.firstAfterDays");
   // The card never stops for good while the account has no factor (bipe#531): at least one snooze, every one positive.
@@ -857,6 +1083,106 @@ export function extractInviteCode(text, reg) {
 export function canProvePhone(e164, regionId, reg) {
   const region = reg.regions.regions.find((r) => r.id === regionId);
   return !!region && typeof e164 === "string" && region.phoneProofCountryCodes.some((code) => e164.startsWith(`+${code}`));
+}
+
+// ADR 0272: a scheme is one proof rail or registry in one country, and it belongs to one region.
+const SCHEME_ASSURANCE = { person: ["bank", "state"], org: ["registry+control"] };
+export function validateSchemes(reg) {
+  const schemes = reg.schemes.schemes;
+  if (!(Array.isArray(schemes) && schemes.length > 0)) throw new Error("schemes: at least one scheme");
+  const ids = new Set();
+  const aliases = new Set();
+  for (const s of schemes) {
+    if (typeof s.id !== "string" || !/^[a-z]{2}\.[a-z0-9-]{1,30}$/.test(s.id)) throw new Error(`schemes: bad id ${s.id}`);
+    if (ids.has(s.id)) throw new Error(`schemes: duplicate ${s.id}`);
+    ids.add(s.id);
+    if (typeof s.country !== "string" || !/^[A-Z]{2}$/.test(s.country) || s.country === "ZZ") throw new Error(`schemes: ${s.id} needs a country`);
+    if (s.id.slice(0, 2) !== s.country.toLowerCase()) throw new Error(`schemes: ${s.id} does not start with its country ${s.country}`);
+    if (!SCHEME_ASSURANCE[s.class]?.includes(s.assurance)) throw new Error(`schemes: ${s.id} has class ${s.class} and assurance ${s.assurance}`);
+    if (s.alias !== undefined) {
+      if (typeof s.alias !== "string" || !s.alias || aliases.has(s.alias)) throw new Error(`schemes: ${s.id} bad alias ${s.alias}`);
+      aliases.add(s.alias);
+    }
+    const names = s.names ?? {};
+    if (!names["pt-BR"] || !names.en) throw new Error(`schemes: ${s.id} needs names in pt-BR and en`);
+  }
+  const owned = new Set();
+  for (const r of reg.regions.regions) {
+    if (!(Array.isArray(r.schemes) && r.schemes.length > 0)) throw new Error(`regions: ${r.id} needs schemes`);
+    for (const id of r.schemes) {
+      if (!ids.has(id)) throw new Error(`regions: ${r.id} has unknown scheme ${id}`);
+      if (owned.has(id)) throw new Error(`regions: scheme ${id} is in two regions`);
+      owned.add(id);
+    }
+  }
+  for (const id of ids) if (!owned.has(id)) throw new Error(`schemes: ${id} has no region`);
+  const order = reg.schemes.personAssurance;
+  if (!Array.isArray(order) || order.map((a) => a.id).sort().join() !== [...SCHEME_ASSURANCE.person].sort().join()) throw new Error("schemes: personAssurance must list every person assurance once");
+  for (const a of order) if (a.mark !== "regular" && a.mark !== "fill") throw new Error(`schemes: personAssurance ${a.id} has mark ${a.mark}`);
+  if (new Set(order.map((a) => a.mark)).size !== order.length) throw new Error("schemes: two assurances share a mark");
+}
+
+// ADR 0272: what a badge level proves, for a feature gate. pix, govbr and cnpj are aliases of a scheme, person and
+// org name theirs. Every other level (institution, brand-mark) is not portable and gives null.
+export function badgeClass(payload, schemes) {
+  const scheme = payload.lvl === "person" || payload.lvl === "org"
+    ? schemes.find((s) => s.id === payload.scheme)
+    : schemes.find((s) => s.alias === payload.lvl);
+  return scheme ? { class: scheme.class, assurance: scheme.assurance, country: scheme.country, scheme: scheme.id } : null;
+}
+
+// ADR 0275: the person proofs of an account, strongest first, one per scheme, from payloads that already passed the
+// badge check on this device. An org badge, a level that is not portable or an unknown scheme gives no proof (fail
+// closed). The first proof draws the compact seal; each proof is one line on the profile.
+export function personProofs(payloads, reg) {
+  const order = reg.schemes.personAssurance;
+  const proofs = new Map();
+  for (const payload of payloads ?? []) {
+    const found = badgeClass(payload, reg.schemes.schemes);
+    if (found?.class !== "person" || proofs.has(found.scheme)) continue;
+    const rank = order.findIndex((a) => a.id === found.assurance);
+    if (rank < 0) continue;
+    proofs.set(found.scheme, { rank, country: found.country, scheme: found.scheme, assurance: found.assurance, mark: order[rank].mark });
+  }
+  // Brazilian proofs first, then other countries' (ADR 0272 decision 7: a foreign seal does not equal a Brazilian one).
+  // Inside each group, strongest first; the sort is stable, so the badge order breaks ties.
+  const home = (proof) => (proof.country === HOME_COUNTRY ? 0 : 1);
+  return [...proofs.values()].sort((a, b) => home(a) - home(b) || a.rank - b.rank).map(({ rank, country, ...proof }) => proof);
+}
+
+// The country of Bipe's own schemes (ADR 0272). personProofs puts its proofs first.
+export const HOME_COUNTRY = "BR";
+
+// ADR 0197, ADR 0272: the region of a user ID in the signed issuer registry, or null. The server name is everything
+// after the first ':'.
+export function regionOfUser(userId, regions) {
+  const colon = typeof userId === "string" ? userId.indexOf(":") : -1;
+  if (colon < 0) return null;
+  const server = userId.slice(colon + 1);
+  return regions.find((r) => r.servers.includes(server))?.id ?? null;
+}
+
+// Reference for the steps that ADR 0272 adds to docs/badge-attestation.md "Verification order", on a payload whose
+// signature and issuer already passed. Returns null, or the error id of the first step that fails.
+export function badgeSchemeError(payload, sender, issuer, schemes, regions) {
+  if (payload.lvl === "person" || payload.lvl === "org") {
+    const text = (v) => typeof v === "string" && v.length > 0;
+    if (!text(payload.name) || !text(payload.msk) || !text(payload.assurance)) return "malformed";
+    if (typeof payload.country !== "string" || !/^[A-Z]{2}$/.test(payload.country)) return "malformed";
+    if (typeof payload.scheme !== "string" || !/^[a-z]{2}\.[a-z0-9-]{1,30}$/.test(payload.scheme)) return "malformed";
+    if (payload.lvl === "org" && (!text(payload.org_id) || payload.org_id.length > 128)) return "malformed";
+    if (payload.lvl === "org" && payload.legal_name !== undefined && !text(payload.legal_name)) return "malformed";
+  }
+  if (!issuer.levels.includes(payload.lvl)) return "level_not_allowed";
+  if (payload.lvl === "person" || payload.lvl === "org") {
+    const scheme = schemes.find((s) => s.id === payload.scheme);
+    if (!scheme) return "unknown_scheme";
+    if (!issuer.schemes.includes(scheme.id)) return "scheme_not_allowed";
+    if (scheme.class !== payload.lvl || scheme.country !== payload.country || scheme.assurance !== payload.assurance) return "scheme_mismatch";
+  }
+  if (payload.sub !== sender) return "subject_mismatch";
+  if (regionOfUser(payload.sub, regions) !== issuer.region) return "region_mismatch";
+  return null;
 }
 
 // ADR 0168, bipe-chat/bipe#680: a Bipe user is a user ID whose server name (everything after the first ':') is in
@@ -1181,6 +1507,23 @@ export function remoteBannerProblem(banner, now) {
   return null;
 }
 
+// --- Settings that follow the account (bipe-chat/bipe#1161; registries/synced-settings.json) ---
+
+/**
+ * The account's settings after one device reads them. `server`: the event content. `local`: the values this device
+ * has, explicit values only. `pending`: keys the person changed here that have not reached the server. `first`: this
+ * device has never read the event for this account. Other keys stay. Swift and Kotlin ports: BipeSyncedSettings.
+ */
+export function syncedSettingsReconcile(server, local, pending, first) {
+  const result = { ...server };
+  if (first) {
+    for (const [key, value] of Object.entries(local)) if (!(key in result)) result[key] = value;
+    if (local.readReceipts === false) result.readReceipts = false;
+  }
+  for (const key of pending) if (key in local) result[key] = local[key];
+  return result;
+}
+
 // --- Cleared DMs (bipe-chat/bipe#464; registries/cleared-chats.json) ---------
 
 const clearedTs = (entry) => (entry && typeof entry === "object" && !Array.isArray(entry) && Number.isSafeInteger(entry.ts) && entry.ts >= 0 ? entry.ts : null);
@@ -1305,7 +1648,9 @@ export function chatListPrompt(eligible, slot, nowMs, reg) {
 // number_moved_out and number_moved_in (bipe#161): the account's number went to, or came from, another account. Each
 // gives a line after the name line, { fact: "numberOut" | "numberIn", at }. numberNotice names the newest of them in the
 // window and is absent without one.
-export function profileFactLines(facts, nowMs, reg) {
+// alwaysCreated: person-profile keeps the account age at any age (ADR 0275 point 13). chat-request keeps the
+// new-account rule of ADR 0049.
+export function profileFactLines(facts, nowMs, reg, { alwaysCreated = false } = {}) {
   const r = reg.profileFacts;
   const day = 86_400_000;
   const inWindow = (list) => (list ?? []).map((t) => Date.parse(t)).filter((t) => Number.isFinite(t) && t <= nowMs && nowMs - t < r.windowDays * day).sort((a, b) => a - b);
@@ -1313,7 +1658,7 @@ export function profileFactLines(facts, nowMs, reg) {
   const photos = inWindow(facts.photo_changes);
   const lines = [];
   const created = facts.created_at ? Date.parse(facts.created_at) : NaN;
-  if (Number.isFinite(created) && created <= nowMs && nowMs - created < r.newAccountDays * day) {
+  if (Number.isFinite(created) && created <= nowMs && (alwaysCreated || nowMs - created < r.newAccountDays * day)) {
     lines.push({ fact: "created", at: new Date(created).toISOString() });
   }
   if (photos.length) lines.push({ fact: "photo", count: photos.length, at: new Date(photos.at(-1)).toISOString() });
@@ -1387,13 +1732,15 @@ export function forwardCount(content, reg) {
 
 /**
  * The content a forward sends: newContent (the m.new_content of the latest edit) or else the original content, without
- * m.relates_to, m.new_content and m.mentions, with forwardKey set to { count: forwardCount(original) + 1 }.
+ * m.relates_to, m.new_content, m.mentions and the public feed mark, with forwardKey set to { count: forwardCount(original) + 1 }.
  */
 export function forwardedContent(original, newContent, reg) {
   const base = { ...(newContent ?? original) };
   delete base["m.relates_to"];
   delete base["m.new_content"];
   delete base["m.mentions"];
+  // bipe-chat/bipe#1260: a copy in another chat is not the public feed post.
+  delete base[reg.groupPowerLevels.publicationOnly.feedPostKey];
   base[reg.voiceMedia.forwardKey] = { count: Math.min(forwardCount(original, reg) + 1, FORWARD_COUNT_MAX) };
   return base;
 }

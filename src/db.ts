@@ -34,7 +34,7 @@ export const MIGRATIONS: readonly string[] = [
      hold_until timestamptz NOT NULL
    );`,
   `ALTER TABLE signups ALTER COLUMN invite_id DROP NOT NULL;`,
-  // Personal invites (docs/growth.md "Throttle"): created_by is NULL for admin invites.
+  // Personal invites ("Throttle" in the Growth document in Starlings): created_by is NULL for admin invites.
   `ALTER TABLE invites ADD COLUMN created_by text;
    CREATE INDEX invites_created_by ON invites (created_by) WHERE created_by IS NOT NULL;
    CREATE TABLE invite_grants (
@@ -1055,6 +1055,195 @@ export const MIGRATIONS: readonly string[] = [
      ADD COLUMN second_seat_skipped boolean NOT NULL DEFAULT false;
    INSERT INTO business_seats (id, business_id, name, role, status)
      SELECT gen_random_uuid(), user_id, 'Responsável', 'owner', 'active' FROM signups WHERE account_type = 'company';`,
+  // Every proof of an account (ADR 0275, bipe#1239). person_identities keeps the rule one CPF, one account, because one
+  // account now has a row per level. A proof binds to a master key (ADR 0239). A row with no master key signs no badge:
+  // no pix or govbr badge has reached a person, so nobody loses a seal and the person verifies again.
+  `CREATE TABLE person_identities (
+     user_id text PRIMARY KEY,
+     cpf_hash text NOT NULL UNIQUE
+   );
+   INSERT INTO person_identities (user_id, cpf_hash) SELECT user_id, cpf_hash FROM person_verifications;
+   ALTER TABLE person_verifications
+     DROP CONSTRAINT person_verifications_pkey,
+     DROP COLUMN cpf_hash,
+     DROP COLUMN device_key,
+     ADD COLUMN master_key text NOT NULL DEFAULT '',
+     ADD PRIMARY KEY (user_id, level);
+   ALTER TABLE person_verifications ALTER COLUMN master_key DROP DEFAULT;`,
+  // Who has each customer chat of a work account (ADR 0284 phase A, bipe#1292). Removing a seat puts its chats back in
+  // the pool (ON DELETE SET NULL). No content.
+  `CREATE TABLE business_chats (
+     business_id text NOT NULL,
+     room_id text NOT NULL,
+     assignee_seat_id uuid REFERENCES business_seats (id) ON DELETE SET NULL,
+     status text NOT NULL CHECK (status IN ('open', 'waiting', 'solved')),
+     opened_at timestamptz NOT NULL DEFAULT now(),
+     updated_at timestamptz NOT NULL DEFAULT now(),
+     PRIMARY KEY (business_id, room_id)
+   );`,
+  // Member identities for Interno (ADR 0284 phase B, bipe#1294). No foreign key to the seat: when the seat goes, the row
+  // stays until retireMembers() has deactivated the Matrix user. The deletion sets retire.
+  `CREATE TABLE business_members (
+     seat_id uuid PRIMARY KEY,
+     business_id text NOT NULL,
+     user_id text NOT NULL UNIQUE,
+     retire boolean NOT NULL DEFAULT false,
+     created_at timestamptz NOT NULL DEFAULT now()
+   );
+   CREATE INDEX business_members_business ON business_members (business_id);
+   ALTER TABLE business_work_settings ADD COLUMN geral_room_id text;`,
+  // Capacity of the node (ADR 0285, bipe#1312). Machine numbers and an account count only, no personal data. Raw samples
+  // stay 7 days, one row per Brazil day stays 2 years (pruneCapacity). capacity_ooms keeps each OOM kill once, so a kill
+  // that shows in many samples counts once.
+  `CREATE TABLE capacity_samples (
+     id bigserial PRIMARY KEY,
+     taken_at timestamptz NOT NULL DEFAULT now(),
+     accounts integer NOT NULL,
+     sample jsonb NOT NULL
+   );
+   CREATE INDEX capacity_samples_taken_at ON capacity_samples (taken_at);
+   CREATE TABLE capacity_days (
+     day date PRIMARY KEY,
+     samples integer NOT NULL,
+     accounts_max integer NOT NULL,
+     cpu_used_max bigint NOT NULL,
+     cpu_allocatable bigint NOT NULL,
+     memory_used_max bigint NOT NULL,
+     memory_allocatable bigint NOT NULL,
+     fs_used_max bigint NOT NULL,
+     fs_capacity bigint NOT NULL,
+     volume_ratio_max real NOT NULL,
+     oom_kills integer NOT NULL
+   );
+   CREATE TABLE capacity_ooms (
+     namespace text NOT NULL,
+     pod text NOT NULL,
+     container text NOT NULL,
+     finished_at timestamptz NOT NULL,
+     seen_at timestamptz NOT NULL DEFAULT now(),
+     PRIMARY KEY (namespace, pod, container, finished_at)
+   );`,
+  // Capacity alerts (ADR 0285, bipe#1313): one row per condition that holds now, and the one staff room of the support bot.
+  `CREATE TABLE capacity_alerts (
+     condition text PRIMARY KEY,
+     since timestamptz NOT NULL DEFAULT now()
+   );
+   CREATE TABLE capacity_alert_room (
+     id integer PRIMARY KEY CHECK (id = 1),
+     room_id text NOT NULL
+   );`,
+  // Signed lists (bipe-chat/bipe#1242): versions that came in through POST /v1/{typ} after the image was built. Public
+  // data signed by the list signers, no personal data, kept for good as the public log (docs/signed-lists.md).
+  `CREATE TABLE signed_lists (
+     typ text NOT NULL,
+     version bigint NOT NULL,
+     envelope text NOT NULL,
+     received_at timestamptz NOT NULL DEFAULT now(),
+     PRIMARY KEY (typ, version)
+   );`,
+  // Interno recovery key (ADR 0284 point 34, bipe#1294): the member identity's matrix-sdk recovery key, sealed with
+  // RecoverySealer. It goes with the row when retireMembers() deletes it.
+  `ALTER TABLE business_members ADD COLUMN recovery_enc bytea;`,
+  // Public feed at bipe.chat/@handle (ADR 0280, bipe-chat/bipe#1177): one feed per handle owner, linked to one group.
+  // Posts are the plain copies that a group admin's app sends. author_id is the admin who posted, never shown.
+  `CREATE TABLE public_feeds (
+     user_id text PRIMARY KEY,
+     room_id text NOT NULL,
+     status text NOT NULL DEFAULT 'test' CHECK (status IN ('test', 'live')),
+     enabled boolean NOT NULL DEFAULT true,
+     created_at timestamptz NOT NULL DEFAULT now(),
+     updated_at timestamptz NOT NULL DEFAULT now()
+   );
+   CREATE TABLE public_feed_posts (
+     id text PRIMARY KEY,
+     user_id text NOT NULL,
+     author_id text,
+     body text NOT NULL CHECK (length(body) BETWEEN 1 AND 4000),
+     created_at timestamptz NOT NULL DEFAULT now(),
+     removed_at timestamptz,
+     removed_by text CHECK (removed_by IN ('owner', 'staff'))
+   );
+   CREATE INDEX public_feed_posts_page ON public_feed_posts (user_id, created_at DESC) WHERE removed_at IS NULL;
+   CREATE INDEX public_feed_posts_author ON public_feed_posts (author_id);`,
+  // ADR 0287: a one-time code to move a personal account's handle to a work account. Only the hash, for 10 minutes.
+  `CREATE TABLE handle_moves (
+     from_user text PRIMARY KEY,
+     code_hash text NOT NULL UNIQUE,
+     expires_at timestamptz NOT NULL
+   );`,
+  // bipe#402 (mz, 9 November 2026): Bipe keeps no records of company partners, who are not Bipe users.
+  `DROP TABLE IF EXISTS cnpj_partners;`,
+  // Verification schemes (ADR 0272, bipe-chat/bipe#1194): a claim and a dedupe key name their scheme. Every existing row is
+  // Brazilian. One verified account per organisation and one account per person stay, now inside one scheme. The
+  // existing CPF hashes stay valid: br.govbr keeps BIPE_CPF_HMAC_SECRET as its dedupe secret.
+  `ALTER TABLE business_claims RENAME COLUMN cnpj TO org_id;
+   ALTER TABLE business_claims ADD COLUMN scheme text NOT NULL DEFAULT 'br.cnpj';
+   ALTER TABLE business_claims ALTER COLUMN scheme DROP DEFAULT;
+   DROP INDEX business_claims_one_verified;
+   CREATE UNIQUE INDEX business_claims_one_verified ON business_claims (scheme, org_id) WHERE status = 'verified';
+   DROP INDEX business_claims_cnpj;
+   CREATE INDEX business_claims_org ON business_claims (scheme, org_id);
+   ALTER TABLE person_identities RENAME COLUMN cpf_hash TO dedupe_hash;
+   ALTER TABLE person_identities ADD COLUMN scheme text NOT NULL DEFAULT 'br.govbr';
+   ALTER TABLE person_identities ALTER COLUMN scheme DROP DEFAULT;
+   ALTER TABLE person_identities DROP CONSTRAINT person_identities_cpf_hash_key, ADD UNIQUE (scheme, dedupe_hash);
+   ALTER TABLE person_identities DROP CONSTRAINT person_identities_pkey, ADD PRIMARY KEY (user_id, scheme);`,
+  // ADR 0283 rule 13 (bipe#1350): a signed-in phone resets a forgotten PIN, method device.
+  `ALTER TABLE recoveries DROP CONSTRAINT recoveries_method_check;
+   ALTER TABLE recoveries ADD CONSTRAINT recoveries_method_check CHECK (method IN ('token', 'email', 'guardian', 'cpf', 'apple', 'google', 'device'));`,
+  // Indexes for two hot lookups: the push filter reads business_chats by room on every push
+  // (push-filter.ts), and the invite reports and the invites foreign key read signups by invite.
+  `CREATE INDEX business_chats_room ON business_chats (room_id) WHERE assignee_seat_id IS NOT NULL;
+   CREATE INDEX signups_invite ON signups (invite_id) WHERE invite_id IS NOT NULL;`,
+  // A person proof of any scheme (ADR 0272, bipe-chat/bipe#1195). The Brazilian levels pix and govbr name their scheme
+  // and keep scheme NULL; level person stores its scheme. One row per level and scheme.
+  `ALTER TABLE person_verifications ADD COLUMN scheme text;
+   ALTER TABLE person_verifications DROP CONSTRAINT person_verifications_level_check;
+   ALTER TABLE person_verifications ADD CONSTRAINT person_verifications_level_check CHECK (level IN ('pix', 'govbr', 'person'));
+   ALTER TABLE person_verifications ADD CONSTRAINT person_verifications_scheme_check CHECK ((level = 'person') = (scheme IS NOT NULL));
+   ALTER TABLE person_verifications DROP CONSTRAINT person_verifications_pkey;
+   CREATE UNIQUE INDEX person_verifications_proof ON person_verifications (user_id, level, (coalesce(scheme, '')));`,
+  // Reports and takedown on the public feed (bipe#1180). A report keeps no reporter; actions feed the transparency report.
+  `CREATE TABLE public_feed_reports (
+     id text PRIMARY KEY,
+     post_id text NOT NULL,
+     reason text NOT NULL CHECK (reason IN ('scam', 'illegal', 'hate', 'privacy', 'other')),
+     state text NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'removed', 'kept')),
+     created_at timestamptz NOT NULL DEFAULT now(),
+     decided_at timestamptz
+   );
+   CREATE INDEX public_feed_reports_open ON public_feed_reports (state, created_at);
+   CREATE INDEX public_feed_reports_post ON public_feed_reports (post_id);
+   CREATE TABLE public_feed_actions (
+     id bigserial PRIMARY KEY,
+     at timestamptz NOT NULL DEFAULT now(),
+     action text NOT NULL CHECK (action IN ('remove_post', 'restore_post', 'feed_off', 'feed_on', 'report_kept')),
+     owner_id text,
+     handle text,
+     post_id text,
+     report_id text,
+     note text CHECK (length(note) <= 500)
+   );
+   CREATE INDEX public_feed_actions_at ON public_feed_actions (at);
+   CREATE INDEX public_feed_actions_owner ON public_feed_actions (owner_id);`,
+  // ADR 0298, bipe#1567: the language of server text per user (no row: pt), and the English text of a news item.
+  `CREATE TABLE user_languages (
+     user_id text PRIMARY KEY,
+     lang text NOT NULL CHECK (lang IN ('pt', 'en')),
+     updated_at timestamptz NOT NULL DEFAULT now()
+   );
+   ALTER TABLE news_items ADD COLUMN body_en text;`,
+  // ADR 0283, bipe#1351: the hardware key of each phone (P-256 SubjectPublicKeyInfo DER), which asks for a one-time
+  // password. One key per Matrix device; the first key stays.
+  `CREATE TABLE device_keys (
+     user_id text NOT NULL,
+     device_id text NOT NULL,
+     public_key bytea NOT NULL,
+     created_at timestamptz NOT NULL DEFAULT now(),
+     last_used_at timestamptz,
+     uses integer NOT NULL DEFAULT 0,
+     PRIMARY KEY (user_id, device_id)
+   );`,
 ];
 
 /** Applies the migrations up to `until` (tests stop before one to check its backfill). */
