@@ -10,19 +10,11 @@ import { PinHasher } from "../../dist/secrets.js";
 import { signup } from "../../dist/signup.js";
 import { finishWebLink } from "../../dist/weblink.js";
 import { isolatedDatabase } from "../helpers/database.mjs";
+import { loopbackUrl } from "./stack.mjs";
 
 // bipe#231: the account flows against real MAS 1.26.0, Synapse v1.162.0 and Postgres 17.6 (test/real/up.sh).
 // The stub tests in test/*.integration.test.mjs assume how MAS answers; these tests check it.
 // Synthetic accounts only. Assertions never print a password, token, PIN or email.
-
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
-function loopbackUrl(name) {
-  const raw = process.env[name];
-  let url;
-  try { url = new URL(raw); } catch { throw new Error(`${name} is not set. Run test/real/up.sh first.`); }
-  if (!LOOPBACK.has(url.hostname) || process.env.NODE_ENV === "production") throw new Error(`${name} must be a loopback URL. Public and production stacks are refused.`);
-  return url.href.replace(/\/$/, "");
-}
 
 const SYNAPSE = loopbackUrl("BIPE_REAL_SYNAPSE_URL");
 const config = {

@@ -9,20 +9,12 @@ import { PinHasher } from "../../dist/secrets.js";
 import { signup } from "../../dist/signup.js";
 import { SynapseAdmin } from "../../dist/synapse-admin.js";
 import { isolatedDatabase } from "../helpers/database.mjs";
+import { loopbackUrl } from "./stack.mjs";
 
 // ADR 0140, bipe#528: account deletion against real MAS 1.26.0 and Synapse v1.162.0 on the disposable local stack
 // (test/real/up.sh). It checks what the stub tests assume: a MAS compatibility token with Synapse admin rights (up.sh
 // issues one) works for make_room_admin, the user redaction and deactivate, and the account cannot sign in after.
 // Synthetic accounts only, on loopback. Never point this at a real server.
-
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
-function loopbackUrl(name) {
-  const raw = process.env[name];
-  let url;
-  try { url = new URL(raw); } catch { throw new Error(`${name} is not set. Run test/real/up.sh first.`); }
-  if (!LOOPBACK.has(url.hostname) || process.env.NODE_ENV === "production") throw new Error(`${name} must be a loopback URL. Public and production stacks are refused.`);
-  return url.href.replace(/\/$/, "");
-}
 
 const SYNAPSE = loopbackUrl("BIPE_REAL_SYNAPSE_URL");
 const config = {

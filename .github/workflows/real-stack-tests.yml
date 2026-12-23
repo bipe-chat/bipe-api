@@ -9,6 +9,8 @@ on:
     paths:
       - "src/accounts.ts"
       - "src/signup.ts"
+      - "src/invites.ts"
+      - "src/auth.ts"
       - "src/mas.ts"
       - "src/weblink.ts"
       - "src/secrets.ts"
@@ -21,6 +23,8 @@ on:
     paths:
       - "src/accounts.ts"
       - "src/signup.ts"
+      - "src/invites.ts"
+      - "src/auth.ts"
       - "src/mas.ts"
       - "src/weblink.ts"
       - "src/secrets.ts"
